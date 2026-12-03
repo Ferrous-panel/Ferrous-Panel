@@ -8,7 +8,10 @@ fi
 REPO_SLUG="${FERROUS_REPO:-Ferrous-panel/Ferrous-Panel}"
 GIT_BRANCH="${FERROUS_BRANCH:-main}"
 FERROUSX_REPO="${FERROUSX_REPO:-Ferrous-panel/FerrousX}"
-FERROUSX_BRANCH="${FERROUSX_BRANCH:-main}"
+FERROUSX_BRANCH="${FERROUSX_BRANCH:-}"
+# Compatibility-verified upstream commit for the standalone FerrousX engine.
+FERROUSX_PINNED_REF="${FERROUSX_PINNED_REF:-48659720268e99940c8c8026c4ba58a2db21183b}"
+FERROUSX_REF="${FERROUSX_REF:-}"
 RELEASE_TAG="${FERROUS_VERSION:-latest}"
 RUST_TOOLCHAIN="${FERROUS_RUST_VERSION:-stable}"
 SRC_DIR="/usr/local/src/ferrous-panel"
@@ -33,7 +36,7 @@ FerrousPanel, Nginx & FerrousX Updater — Usage: sudo fp update [OPTIONS]
   --ferrousx / --ferrousx-only Sync & rebuild FerrousX
   --js-only / --no-js-toolchain Sync or skip Bun + Tailwind CSS v4
   --engine <nginx|ferrousx>    Target web engine
-  --branch <B> | --ferrousx-branch <B> | --version <TAG>
+  --branch <B> | --ferrousx-ref <REF> | --ferrousx-branch <B> | --version <TAG>
   --bind <IP> | --domain <DOMAIN> | --insecure-skip-verify | -h, --help
 EOF_HELP
 }
@@ -59,6 +62,7 @@ nginx) FORCE_NGINX=true ;;
 *) echo -e "${RED}[ERROR] --engine must be 'nginx' or 'ferrousx' (got '${2:-}').${NC}" >&2; exit 1 ;;
 esac
 shift 2 ;;
+--ferrousx-ref) FERROUSX_REF="$2"; shift 2 ;;
 --ferrousx-branch) FERROUSX_BRANCH="$2"; shift 2 ;;
 --branch) GIT_BRANCH="$2"; shift 2 ;;
 --version) RELEASE_TAG="$2"; shift 2 ;;
@@ -521,26 +525,26 @@ EOF_FX_SVC
 systemctl daemon-reload 2>/dev/null || true
 }
 update_ferrousx_from_github() {
-echo -e "${BLUE}${BOLD}[*] Checking FerrousX updates (${FERROUSX_REPO}@${FERROUSX_BRANCH})...${NC}"
+local fx_ref="${FERROUSX_REF:-${FERROUSX_BRANCH:-${FERROUSX_PINNED_REF}}}"
+echo -e "${BLUE}${BOLD}[*] Checking FerrousX updates (${FERROUSX_REPO}@${fx_ref})...${NC}"
 local fx_installed=false fx_skipped=false fx_target_sha="" fx_dir="${FERROUSX_SRC_DIR}"
 if [ "$PREBUILT_ONLY" = false ] && command -v cargo >/dev/null 2>&1 && command -v git >/dev/null 2>&1; then
 mkdir -p "$(dirname "${fx_dir}")"
 if (
 if [ -d "${fx_dir}/.git" ]; then
-git -C "${fx_dir}" fetch --depth 1 --force --quiet origin "${FERROUSX_BRANCH}:refs/remotes/origin/${FERROUSX_BRANCH}" || \
-git -C "${fx_dir}" fetch --depth 1 --quiet origin "${FERROUSX_BRANCH}"
+git -C "${fx_dir}" fetch --depth 1 --force --quiet origin "${fx_ref}" || \
+git -C "${fx_dir}" fetch --depth 1 --quiet origin "${fx_ref}"
 else
-rm -rf "${fx_dir}" && git clone --depth 1 --branch "${FERROUSX_BRANCH}" "https://github.com/${FERROUSX_REPO}.git" "${fx_dir}"
-fi
+rm -rf "${fx_dir}" && git init -q "${fx_dir}" && git -C "${fx_dir}" remote add origin "https://github.com/${FERROUSX_REPO}.git" && git -C "${fx_dir}" fetch --depth 1 --force --quiet origin "${fx_ref}"
+fi &&
+git -C "${fx_dir}" checkout --force --detach FETCH_HEAD >/dev/null 2>&1
 ); then
-fx_target_sha="$(git -C "${fx_dir}" rev-parse "origin/${FERROUSX_BRANCH}" 2>/dev/null || git -C "${fx_dir}" rev-parse FETCH_HEAD 2>/dev/null || git -C "${fx_dir}" rev-parse HEAD 2>/dev/null || echo '')"
+fx_target_sha="$(git -C "${fx_dir}" rev-parse HEAD 2>/dev/null || echo '')"
 local fx_cache_tag="${fx_target_sha:+${fx_target_sha}-fp-ssl-v6}" fx_prev_sha
 fx_prev_sha="$(cat "${FERROUSX_COMMIT_FILE}" 2>/dev/null || echo '')"
 if [ "$FORCE_REBUILD" = false ] && [ -x "${BIN_FERROUSX}" ] && [ -n "${fx_cache_tag}" ] && [ "${fx_prev_sha}" = "${fx_cache_tag}" ]; then
 echo -e "${GREEN}[+] FerrousX already up to date (${fx_target_sha:0:8}).${NC}"
 fx_installed=true; fx_skipped=true
-else
-git -C "${fx_dir}" reset --hard "origin/${FERROUSX_BRANCH}" >/dev/null 2>&1 || git -C "${fx_dir}" reset --hard FETCH_HEAD >/dev/null 2>&1 || true
 fi
 fi
 if [ "$fx_skipped" = false ] && [ -d "${fx_dir}/.git" ]; then

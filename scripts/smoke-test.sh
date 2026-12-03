@@ -95,6 +95,14 @@ echo -e "${BOLD}================================================================
 echo -e "${BOLD}  FerrousPanel — Ubuntu 24.04 End-to-End Smoke & Security Verification${NC}"
 echo -e "${BOLD}==============================================================================${NC}"
 
+# The daemon caches credentials at startup and `fp passwd` only restarts a systemd
+# unit, so on a fresh CI host the password must be rotated BEFORE the daemon loads it.
+ADMIN_PASS="${FERROUS_SMOKE_PASS:-}"
+if [ -z "${ADMIN_PASS}" ] && [ -x "${PANEL_BIN}" ]; then
+  PASS_OUT="$("${PANEL_BIN}" --data-dir "${DATA_DIR}" --wwwroot "${WWWROOT}" --admin-username "${ADMIN_USER}" fp passwd --generate 2>&1 || true)"
+  ADMIN_PASS="$(echo "${PASS_OUT}" | awk -F': ' '/Generated one-time password/ {print $2}' | tr -d '\r\n' || true)"
+fi
+
 AUTH_TOKEN=""
 if ! curl -fsS "${PANEL_URL}/api/health" >/dev/null 2>&1; then
   if [ -x "${PANEL_BIN}" ]; then
@@ -181,17 +189,16 @@ fi
 # ==============================================================================
 # Authenticate with real Argon2id credentials
 # ==============================================================================
-ADMIN_PASS="${FERROUS_SMOKE_PASS:-}"
-if [ -z "${ADMIN_PASS}" ] && [ -x "${PANEL_BIN}" ]; then
-  PASS_OUT="$("${PANEL_BIN}" --data-dir "${DATA_DIR}" --wwwroot "${WWWROOT}" --admin-username "${ADMIN_USER}" fp passwd --generate 2>&1 || true)"
-  ADMIN_PASS="$(echo "${PASS_OUT}" | awk -F': ' '/Generated one-time password/ {print $2}' | tr -d '\r\n' || true)"
-fi
-
 if [ -n "${ADMIN_PASS}" ]; then
   LOGIN_JSON="$(curl -sS -X POST "${PANEL_URL}/api/auth/login" \
     -H "Content-Type: application/json" \
     -d "{\"username\":\"${ADMIN_USER}\",\"password\":\"${ADMIN_PASS}\",\"rememberMe\":false}" || true)"
   AUTH_TOKEN="$(echo "${LOGIN_JSON}" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')"
+  if [ -z "${AUTH_TOKEN}" ]; then
+    echo -e "${YELLOW}  Login did not return a session token. Response: ${LOGIN_JSON}${NC}" >&2
+  fi
+else
+  echo -e "${YELLOW}  No smoke-test admin password available (fp passwd --generate failed or binary missing)${NC}" >&2
 fi
 
 # ==============================================================================

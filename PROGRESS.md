@@ -16,7 +16,7 @@
 - [x] **1.3** `modules/extended/ssh_admin.rs`: Thu hẹp allowlist WebSSH (`sysctl` chỉ đọc, `ip` chỉ đọc, chặn `ss -K`, chặn `journalctl --vacuum*/--rotate/--flush`, `ls` chỉ trong `wwwroot`/`data_dir` sau `canonicalize`), bỏ output giả (`whoami` gọi `id -un`, thiếu binary trả `409 Conflict`).
 - [x] **1.4** `modules/files.rs`: Chống SSRF cho `remote_download` (`--max-redirs 0`, `--proto-redir =http,https`, phân giải DNS trước + ghim IP qua `--resolve`, chặn IP nội bộ/CGNAT `100.64.0.0/10`/`0.0.0.0/8`/`192.0.0.0/24`/`198.18.0.0/15`/`169.254.169.254`/`::ffff:a.b.c.d` và host số decimal/hex/octal).
 - [x] **1.5** `modules/files.rs`: Kiểm tra symlink trong ZIP (`unzip -Z` + staging dir check) và tách `tar -tf` + `tar -tvf` xử lý đúng tên file có khoảng trắng.
-- [x] **1.6** `system/cmd.rs`: Giới hạn đọc stdout/stderr ngay khi đọc (`AsyncReadExt::take(64 KiB)`), thêm `validate_no_flag_injection` + `--` trước tham số vị trí.
+- [x] **1.6** `system/cmd.rs`: Giới hạn đọc stdout/stderr ngay khi đọc (`AsyncReadExt::take(512 KiB)`), thêm `validate_no_flag_injection` + `--` trước tham số vị trí.
 - [x] **1.7** `state.rs` & `api/telemetry.rs`: Thay `std::process::Command` blocking ngoài allowlist bằng `executor.run(AllowedBinary::Nginx, &["-v"], ...)`.
 - [x] **1.8** `api/mod.rs`: Rà soát `/api/actix-gateway/{subsystem}` — giữ lại để đảm bảo tương thích với bộ kiểm thử hợp đồng (`tests/modules.rs`, `tests/contract.rs`).
 
@@ -51,6 +51,7 @@
 - [x] **6.2** Thêm `crates/ferrous-panel/tests/security_and_real_ops.rs` và `crates/ferrousx/tests/ipc_and_site_features.rs` (kể cả `MockExecutor` kiểm chứng chuỗi lệnh & rollback).
 - [x] **6.3** Cập nhật `.github/workflows/ci-release.yml`: chỉ publish Release khi push tag `v*` và thêm job `integration-smoke-test` trên `ubuntu-24.04` cài `nginx`, `php-fpm`, `mariadb-server`, `ufw`.
 - [x] **6.4** Đồng bộ `PROGRESS.md` và `README.md`.
+- [x] **6.5** Pin upstream FerrousX: `install.sh`/`update.sh` mặc định build `Ferrous-panel/FerrousX@48659720268e99940c8c8026c4ba58a2db21183b` (commit đã đối chiếu giao thức UDS IPC); ghi đè bằng `FERROUSX_REF=<branch|tag|commit>` hoặc `update.sh --ferrousx-ref <ref>` (`--ferrousx-branch` vẫn là alias).
 
 ---
 
