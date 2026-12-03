@@ -6,9 +6,9 @@
 
 Open-source, 100% pure-Rust Ubuntu 22.04 / 24.04 LTS VPS Control Panel (`ferrous-panel` + optional `ferrousx-bin`).
 
-- **100% Pure-Rust Production Binary (Zero Node.js on VPS)**: The native web UI (`crates/ferrous-panel/src/ui/assets/`) is embedded directly into the `ferrous-panel` binary via `rust-embed` with zero Node.js runtime or build dependency on the server.
+- **100% Pure-Rust Production Binary (Zero Node.js on VPS)**: The native web UI (`crates/ferrous-panel/src/ui/assets/`) is embedded directly into the `ferrous-panel` binary at compile time via `include_str!` (`rust-embed` is used only for the optional legacy Vite `dist/` UI) with zero Node.js runtime or build dependency on the server.
 - **Secure-by-Default Installer (`install.sh`)**: Defaults to loopback bind (`FERROUS_BIND=127.0.0.1`), enforces SHA-256 checksum verification (`SHA256SUMS.txt`, failing closed unless `--insecure-skip-verify` is explicitly passed), warns loudly when binding publicly without HTTPS, auto-provisions 2GB swap on low-RAM VPS (`< 4GB`), and uses Rust `stable (>= 1.89)`.
-- **Zero Fabricated Data & Live Capabilities (`GET /api/capabilities`)**: System metrics are read from `/proc` + `sysinfo`; all privileged host operations run via allowlisted argv execution (`execve`, no `sh -c`) with bounded 64 KiB stdout/stderr capture, verification readbacks, and automatic rollback on failure. Missing host packages report `unavailable` with install hints (and return `HTTP 409 Conflict` on execution) instead of simulating success.
+- **Zero Fabricated Data & Live Capabilities (`GET /api/capabilities`)**: System metrics are read from `/proc` + `sysinfo`; all privileged host operations run via allowlisted argv execution (`execve`, no `sh -c`) with bounded 512 KiB stdout/stderr capture, verification readbacks, and automatic rollback on failure. Missing host packages report `unavailable` with install hints (and return `HTTP 409 Conflict` on execution) instead of simulating success.
 
 ---
 
@@ -88,6 +88,9 @@ curl -fsSL https://raw.githubusercontent.com/Ferrous-panel/Ferrous-Panel/main/un
    - **System Optimizer**: Allowlisted `sysctl` directives written to `/etc/sysctl.d/99-ferrous-optimizer.conf`, verified via `sysctl -p` + `/proc/sys` readback with rollback on error.
    - **Cron & Backups**: Real `crontab -u` management, `tar --zstd` archives with SHA-256 verification before restore.
 
+### FerrousX Upstream Pin
+The installer/updater builds the standalone FerrousX engine from [`Ferrous-panel/FerrousX`](https://github.com/Ferrous-panel/FerrousX) pinned to the compatibility-verified commit `48659720268e99940c8c8026c4ba58a2db21183b` — the revision the bundled `crates/ferrousx` UDS IPC client is validated against. Override per run with `FERROUSX_REF=<branch|tag|commit>` (install.sh) or `--ferrousx-ref <ref>` (update.sh; `--ferrousx-branch` remains an alias). Set `FERROUSX_REF=main` to track upstream latest at your own risk.
+
 ---
 
 ## Experimental / Optional Subsystems
@@ -138,6 +141,8 @@ sudo bash scripts/smoke-test.sh
 ```text
 ├── Cargo.toml                         # Rust 1.89+ Workspace (ferrous-panel + ferrousx)
 ├── PROGRESS.md                        # Remediation & verification status log
+├── src/ + index.html + vite.config.ts  # Optional legacy React/Vite UI (only served with FERROUS_LEGACY_DIST_UI=1)
+├── package.json                       # Legacy frontend toolchain (not required to build ferrous-panel)
 ├── crates/
 │   ├── ferrous-panel/                 # Control plane daemon, API, auth, modules, fp CLI & Native UI
 │   │   ├── src/ui/assets/             # Pure-Rust embedded Native UI (HTML/CSS/ES6, zero Node.js)
@@ -150,6 +155,8 @@ sudo bash scripts/smoke-test.sh
 ├── install.sh / update.sh / uninstall.sh
 └── .github/workflows/ci-release.yml   # Workspace clippy/test, Ubuntu 24.04 smoke test & tag-only releases
 ```
+
+> The root `src/` React/Vite app is a legacy preview UI: it is only served when `FERROUS_LEGACY_DIST_UI=1` and a built `dist/` exists. The production control panel is the Pure-Rust native UI embedded from `crates/ferrous-panel/src/ui/assets/`.
 
 ## License
 

@@ -5,8 +5,8 @@
 # Automatically:
 #   1. Provisions a 2GB /swapfile if RAM < 4GB and no swap is active (OOM guard)
 #   2. Installs system packages + Rust stable (1.89+) toolchain (rustup + cargo)
-#   3. Fetches prebuilt static UI (dist/) & compiles ferrous-panel via Cargo
-#      (zero Node.js or npm needed on the VPS; embeds dist/ via rust-embed)
+#   3. Compiles ferrous-panel via Cargo with the built-in Pure-Rust Native UI
+#      embedded at compile time (zero Node.js or npm needed on the VPS)
 #   4. Configures Nginx or FerrousX, Argon2id 0600 credentials, systemd & UFW
 #
 # 1-Command Install (default Nginx engine):
@@ -28,7 +28,10 @@ NC='\033[0m'
 REPO_SLUG="${FERROUS_REPO:-Ferrous-panel/Ferrous-Panel}"
 GIT_BRANCH="${FERROUS_BRANCH:-main}"
 FERROUSX_REPO="${FERROUSX_REPO:-Ferrous-panel/FerrousX}"
-FERROUSX_BRANCH="${FERROUSX_BRANCH:-main}"
+FERROUSX_BRANCH="${FERROUSX_BRANCH:-}"
+# Compatibility-verified upstream commit for the standalone FerrousX engine.
+FERROUSX_PINNED_REF="${FERROUSX_PINNED_REF:-48659720268e99940c8c8026c4ba58a2db21183b}"
+FERROUSX_REF="${FERROUSX_REF:-}"
 RELEASE_TAG="${FERROUS_VERSION:-latest}"
 RUST_TOOLCHAIN="${FERROUS_RUST_VERSION:-stable}"
 PANEL_BIND="${FERROUS_BIND:-127.0.0.1}"
@@ -597,20 +600,21 @@ else
   fi
 
   if [ "$WEB_ENGINE" = "ferrousx" ]; then
-    echo -e "${CYAN}[*] Syncing latest FerrousX from GitHub (${FERROUSX_REPO}@${FERROUSX_BRANCH}) into ${FERROUSX_SRC_DIR}...${NC}"
+    FX_REF="${FERROUSX_REF:-${FERROUSX_BRANCH:-${FERROUSX_PINNED_REF}}}"
+    echo -e "${CYAN}[*] Syncing FerrousX from GitHub (${FERROUSX_REPO}@${FX_REF}) into ${FERROUSX_SRC_DIR}...${NC}"
     FX_BUILT=false
     mkdir -p "$(dirname "${FERROUSX_SRC_DIR}")"
     if (
       if [ -d "${FERROUSX_SRC_DIR}/.git" ]; then
-        (git -C "${FERROUSX_SRC_DIR}" fetch --depth 1 --force origin "${FERROUSX_BRANCH}:refs/remotes/origin/${FERROUSX_BRANCH}" || \
-         git -C "${FERROUSX_SRC_DIR}" fetch --depth 1 origin "${FERROUSX_BRANCH}") &&
-        (git -C "${FERROUSX_SRC_DIR}" reset --hard "origin/${FERROUSX_BRANCH}" || \
-         git -C "${FERROUSX_SRC_DIR}" reset --hard FETCH_HEAD || \
-         git -C "${FERROUSX_SRC_DIR}" reset --hard HEAD)
+        git -C "${FERROUSX_SRC_DIR}" fetch --depth 1 --force origin "${FX_REF}" || \
+          git -C "${FERROUSX_SRC_DIR}" fetch --depth 1 origin "${FX_REF}"
       else
         rm -rf "${FERROUSX_SRC_DIR}" &&
-        git clone --depth 1 --branch "${FERROUSX_BRANCH}" "https://github.com/${FERROUSX_REPO}.git" "${FERROUSX_SRC_DIR}"
-      fi
+        git init -q "${FERROUSX_SRC_DIR}" &&
+        git -C "${FERROUSX_SRC_DIR}" remote add origin "https://github.com/${FERROUSX_REPO}.git" &&
+        git -C "${FERROUSX_SRC_DIR}" fetch --depth 1 --force origin "${FX_REF}"
+      fi &&
+      git -C "${FERROUSX_SRC_DIR}" checkout --force --detach FETCH_HEAD
     ); then
       FX_COMMIT="$(git -C "${FERROUSX_SRC_DIR}" rev-parse --short HEAD 2>/dev/null || echo 'main')"
       if [ -f "${FERROUSX_SRC_DIR}/Cargo.toml" ] && grep -q '^rust-version = ' "${FERROUSX_SRC_DIR}/Cargo.toml"; then
@@ -1408,7 +1412,7 @@ echo ""
 echo -e "${GREEN}==============================================================================${NC}"
 echo -e "${GREEN}${BOLD}  FerrousPanel Installed Cleanly (100% Pure-Rust + Cargo stable)${NC}"
 echo -e "${GREEN}==============================================================================${NC}"
-echo -e "  Binary            : ${BIN_PANEL} (embedded dist/ SPA)"
+echo -e "  Binary            : ${BIN_PANEL} (embedded Pure-Rust Native UI)"
 echo -e "  CLI Symlinks      : fp / ferrous -> ${BIN_PANEL}"
 echo -e "  Rust Toolchain    : $(cargo --version 2>/dev/null || echo 'prebuilt')"
 echo -e "  JS/CSS Zero-Node  : bun=$(/usr/local/bin/bun --version 2>/dev/null || echo 'not-installed') | tailwindcss=$([ -x /usr/local/bin/tailwindcss ] && echo 'v4-standalone' || echo 'not-installed') (Node.js NOT required)"
