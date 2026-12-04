@@ -1,4 +1,5 @@
 # FerrousPanel
+<img width="400" height="400" alt="image" src="https://github.com/user-attachments/assets/2893f4dc-5892-47b4-96cc-700e7d997a98" />
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-orange.svg)](LICENSE)
 [![Rust: 1.89+](https://img.shields.io/badge/Rust-1.89%2B-dea584.svg)](Cargo.toml)
