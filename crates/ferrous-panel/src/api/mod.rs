@@ -183,6 +183,18 @@ fn register_p5_real_routes(cfg: &mut web::ServiceConfig) {
             web::post().to(files::delete_batch),
         )
         .route(
+            "/files/{app_id}/transfer",
+            web::post().to(files::transfer_nodes),
+        )
+        .route(
+            "/files/{app_id}/{file_id}/download",
+            web::get().to(files::download_file),
+        )
+        .route(
+            "/files/{app_id}/{file_id}/chmod",
+            web::post().to(files::chmod_node),
+        )
+        .route(
             "/files/{app_id}/{file_id}/extract",
             web::post().to(files::extract_archive),
         )
@@ -511,7 +523,7 @@ fn register_pma_api_routes(cfg: &mut web::ServiceConfig) {
         .default_service(web::to(not_implemented));
 }
 
-/// Mounts `/api`, `/phpadmin/api`, `/phpmyadmin/api`, and `/pgadmin/api` scopes protected by
+/// Mounts `/api`, `/FPDatabase/api`, `/phpmyadmin/api`, and `/pgadmin/api` scopes protected by
 /// authentication middleware on all routes except public health/login endpoints.
 pub fn configure_api(cfg: &mut web::ServiceConfig) {
     cfg.service(
@@ -535,6 +547,26 @@ pub fn configure_api(cfg: &mut web::ServiceConfig) {
                     .default_service(web::to(not_implemented)),
             )
             .default_service(web::to(not_implemented)),
+    )
+    .service(
+        web::scope("/FPDatabase/api")
+            .wrap(from_fn(require_auth))
+            .configure(register_pma_api_routes),
+    )
+    .service(
+        web::scope("/fpdatabase/api")
+            .wrap(from_fn(require_auth))
+            .configure(register_pma_api_routes),
+    )
+    .service(
+        web::scope("/FPbatase/api")
+            .wrap(from_fn(require_auth))
+            .configure(register_pma_api_routes),
+    )
+    .service(
+        web::scope("/fpbatase/api")
+            .wrap(from_fn(require_auth))
+            .configure(register_pma_api_routes),
     )
     .service(
         web::scope("/phpadmin/api")

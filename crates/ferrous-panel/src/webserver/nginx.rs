@@ -385,10 +385,10 @@ impl WebServerEngine for NginxEngine {
             "    location ^~ /.well-known/acme-challenge/ {{\n        root {acme_str};\n        default_type \"text/plain\";\n        try_files $uri =404;\n    }}"
         );
         let pma_block = concat!(
-            "    location = /phpadmin {\n",
-            "        return 301 $scheme://$http_host/phpadmin/;\n",
+            "    location = /FPDatabase {\n",
+            "        return 301 $scheme://$http_host/FPDatabase/;\n",
             "    }\n\n",
-            "    location ^~ /phpadmin/ {\n",
+            "    location ^~ /FPDatabase/ {\n",
             "        proxy_pass http://127.0.0.1:888;\n",
             "        proxy_set_header Host $http_host;\n",
             "        proxy_set_header X-Real-IP $remote_addr;\n",

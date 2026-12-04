@@ -27,14 +27,9 @@ CHECK_ONLY=false; PREBUILT_ONLY=false; SOURCE_ONLY=false; FULL_LTO=false; FORCE_
 EXPLICIT_BIND=""; EXPLICIT_DOMAIN=""; PANEL_CONFIG_CHANGED=false
 usage() {
 cat <<'EOF_HELP'
-FerrousPanel, Nginx & FerrousX Updater — Usage: sudo fp update [OPTIONS]
-  --check | --prebuilt | --source | --full-lto | --force | --rollback
-  --nginx / --nginx-only       Sync, validate & reload Nginx
-  --ferrousx / --ferrousx-only Sync & rebuild FerrousX
-  --js-only / --no-js-toolchain Sync or skip Bun + Tailwind CSS v4
-  --engine <nginx|ferrousx>    Target web engine
-  --branch <B> | --ferrousx-branch <B> | --version <TAG>
-  --bind <IP> | --domain <DOMAIN> | --insecure-skip-verify | -h, --help
+Usage: sudo fp update [--check|--prebuilt|--source|--full-lto|--force|--rollback]
+  [--nginx|--nginx-only|--ferrousx|--ferrousx-only|--engine <nginx|ferrousx>]
+  [--js-only|--no-js-toolchain] [--branch <B>] [--version <TAG>] [--domain <D>]
 EOF_HELP
 }
 while [[ $# -gt 0 ]]; do
@@ -284,8 +279,8 @@ local pma_dir="/www/server/phpmyadmin" pma_router="/www/server/ferrous-pma-route
 mkdir -p /www/server "${pma_tmp}"
 chmod 0755 /www /www/server /var/lib/phpmyadmin 2>/dev/null || true
 chmod 0770 "${pma_tmp}" 2>/dev/null || true
-local php_bin="" php_ver=""
-for cand in /usr/bin/php8.3 /usr/bin/php8.2 /usr/bin/php8.1 /usr/bin/php8.4 /usr/bin/php /usr/bin/php7.4; do
+local php_bin="" php_ver="" php_cands="/usr/bin/php8.3 /usr/bin/php8.2 /usr/bin/php8.1 /usr/bin/php8.4 /usr/bin/php /usr/bin/php7.4"
+for cand in $php_cands; do
 if [ -x "$cand" ]; then
 php_bin="$cand"
 case "$cand" in /usr/bin/php[0-9].[0-9]) php_ver="${cand#/usr/bin/php}" ;; esac
@@ -294,13 +289,10 @@ fi
 done
 if { [ -z "$php_bin" ] || ! "$php_bin" -m 2>/dev/null | grep -qi '^mysqli$' || ! "$php_bin" -m 2>/dev/null | grep -qi '^mbstring$' || ! "$php_bin" -m 2>/dev/null | grep -qi '^xml$'; } && command -v apt-get >/dev/null 2>&1; then
 DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
-[ -n "$php_ver" ] && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
-"php${php_ver}-cli" "php${php_ver}-mysql" "php${php_ver}-mbstring" "php${php_ver}-xml" "php${php_ver}-zip" "php${php_ver}-curl" "php${php_ver}-gd" "php${php_ver}-intl" "php${php_ver}-bz2" >/dev/null 2>&1 || true
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
-php-cli php-mysql php-mbstring php-xml php-zip php-curl php-gd php-intl php-bz2 >/dev/null 2>&1 || true
-for cand in /usr/bin/php8.3 /usr/bin/php8.2 /usr/bin/php8.1 /usr/bin/php8.4 /usr/bin/php /usr/bin/php7.4; do
-if [ -x "$cand" ]; then php_bin="$cand"; break; fi
-done
+local apt_opts=(-y -qq -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+[ -n "$php_ver" ] && DEBIAN_FRONTEND=noninteractive apt-get install "${apt_opts[@]}" "php${php_ver}-"{cli,mysql,mbstring,xml,zip,curl,gd,intl,bz2} >/dev/null 2>&1 || true
+DEBIAN_FRONTEND=noninteractive apt-get install "${apt_opts[@]}" php-{cli,mysql,mbstring,xml,zip,curl,gd,intl,bz2} >/dev/null 2>&1 || true
+for cand in $php_cands; do [ -x "$cand" ] && { php_bin="$cand"; break; }; done
 fi
 if [ ! -f "${pma_dir}/index.php" ]; then
 mkdir -p "${pma_dir}"
@@ -566,6 +558,7 @@ local srv_rs="${fx_dir}/crates/ferrousx-http/src/server.rs"
 if [ -f "${srv_rs}" ]; then
 sed -i 's/if is_panel_request(req, \&norm_path, cfg)/if false \&\& is_panel_request(req, \&norm_path, cfg)/g; s/if cfg\.enable_phpmyadmin_route && is_admin_or_panel_host(host_no_port, cfg)/if cfg.enable_phpmyadmin_route/; s/mut stream: up_stream,/stream: mut up_stream,/g' "${srv_rs}"
 grep -q '"/pgadmin"' "${srv_rs}" || sed -i 's#norm_path == "/phpadmin" || norm_path == "/phpmyadmin"#norm_path == "/phpadmin" || norm_path == "/phpmyadmin" || norm_path == "/pgadmin"#; s#norm_path.starts_with("/phpadmin/") || norm_path.starts_with("/phpmyadmin/")#norm_path.starts_with("/phpadmin/") || norm_path.starts_with("/phpmyadmin/") || norm_path.starts_with("/pgadmin/")#' "${srv_rs}"
+grep -q '"/FPDatabase"' "${srv_rs}" || sed -i 's#norm_path == "/phpadmin"#norm_path == "/FPDatabase" || norm_path == "/fpdatabase" || norm_path == "/phpadmin"#; s#norm_path.starts_with("/phpadmin/")#norm_path.starts_with("/FPDatabase/") || norm_path.starts_with("/fpdatabase/") || norm_path.starts_with("/phpadmin/")#' "${srv_rs}"
 if grep -q 'while let Some(chunk) = match decoder\.next_decoded()' "${srv_rs}"; then
 awk '/while let Some\(chunk\) = match decoder\.next_decoded\(\) \{/ { print "let mut stream_err = false; loop { match decoder.next_decoded() { Ok(Some(chunk)) => { write_http1_stream_chunk(stream, &chunk, use_chunked, stats).await?; } Ok(None) => break, Err(_) => { stream_err = true; break; } } } if stream_err || decoder.is_done() { break; }"; skip = 8; next } skip > 0 { skip--; next } { print }' "${srv_rs}" > "${srv_rs}.tmp" && mv "${srv_rs}.tmp" "${srv_rs}"
 fi
@@ -977,10 +970,10 @@ ngx_default_target="$(readlink -f /etc/nginx/sites-enabled/default 2>/dev/null |
 if [ "$ngx_default_target" = "/etc/nginx/sites-available/default" ] || \
 { [ "$ngx_default_target" = "/etc/nginx/sites-available/ferrous-default.conf" ] && \
 head -n 1 /etc/nginx/sites-available/ferrous-default.conf 2>/dev/null | grep -q 'Managed by FerrousPanel' && \
-{ ! grep -q '/pgadmin/' /etc/nginx/sites-available/ferrous-default.conf 2>/dev/null || \
+{ ! grep -q 'FPDatabase' /etc/nginx/sites-available/ferrous-default.conf 2>/dev/null || \
 ! grep -q '/www/server/default' /etc/nginx/sites-available/ferrous-default.conf 2>/dev/null; }; }; then
 cat > /etc/nginx/sites-available/ferrous-default.conf <<'EOF_NGX_DEF'
-# Managed by FerrousPanel — Default catch-all vhost (/phpadmin/ /phpmyadmin/ /pgadmin/)
+# Managed by FerrousPanel — Default catch-all vhost (/FPDatabase/ /phpmyadmin/ /pgadmin/)
 server {
     listen 80 default_server;
     listen [::]:80 default_server;
@@ -993,8 +986,8 @@ server {
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
     location ^~ /.well-known/acme-challenge/ { root /www/acme; default_type "text/plain"; try_files $uri =404; }
-    location ~ ^/(phpadmin|phpmyadmin|pgadmin)$ { return 301 $scheme://$http_host$uri/; }
-    location ~ ^/(phpadmin|phpmyadmin|pgadmin)/ { proxy_pass http://127.0.0.1:888; }
+    location ~* ^/(FPDatabase|FPbatase|phpadmin|phpmyadmin|pgadmin)$ { return 301 $scheme://$http_host$uri/; }
+    location ~* ^/(FPDatabase|FPbatase|phpadmin|phpmyadmin|pgadmin)/ { proxy_pass http://127.0.0.1:888; }
     location / { try_files $uri $uri/ /index.html; }
 }
 EOF_NGX_DEF

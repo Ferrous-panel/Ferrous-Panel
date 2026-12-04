@@ -592,6 +592,14 @@ impl SiteSpec {
             matches!(
                 p,
                 "/"
+                    | "/FPDatabase"
+                    | "/FPDatabase/"
+                    | "/fpdatabase"
+                    | "/fpdatabase/"
+                    | "/FPbatase"
+                    | "/FPbatase/"
+                    | "/fpbatase"
+                    | "/fpbatase/"
                     | "/phpadmin"
                     | "/phpadmin/"
                     | "/phpmyadmin"

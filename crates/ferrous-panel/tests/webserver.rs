@@ -461,11 +461,11 @@ server {
         try_files $uri =404;
     }
 
-    location = /phpadmin {
-        return 301 $scheme://$http_host/phpadmin/;
+    location = /FPDatabase {
+        return 301 $scheme://$http_host/FPDatabase/;
     }
 
-    location ^~ /phpadmin/ {
+    location ^~ /FPDatabase/ {
         proxy_pass http://127.0.0.1:888;
         proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
@@ -547,11 +547,11 @@ server {
         try_files $uri =404;
     }
 
-    location = /phpadmin {
-        return 301 $scheme://$http_host/phpadmin/;
+    location = /FPDatabase {
+        return 301 $scheme://$http_host/FPDatabase/;
     }
 
-    location ^~ /phpadmin/ {
+    location ^~ /FPDatabase/ {
         proxy_pass http://127.0.0.1:888;
         proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;

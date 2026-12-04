@@ -647,6 +647,7 @@ else
           sed -i 's/if cfg\.enable_phpmyadmin_route && is_admin_or_panel_host(host_no_port, cfg)/if cfg.enable_phpmyadmin_route/' "${FERROUSX_SRC_DIR}/crates/ferrousx-http/src/server.rs"
         fi
         grep -q '"/pgadmin"' "${FERROUSX_SRC_DIR}/crates/ferrousx-http/src/server.rs" || sed -i 's#norm_path == "/phpadmin" || norm_path == "/phpmyadmin"#norm_path == "/phpadmin" || norm_path == "/phpmyadmin" || norm_path == "/pgadmin"#; s#norm_path.starts_with("/phpadmin/") || norm_path.starts_with("/phpmyadmin/")#norm_path.starts_with("/phpadmin/") || norm_path.starts_with("/phpmyadmin/") || norm_path.starts_with("/pgadmin/")#' "${FERROUSX_SRC_DIR}/crates/ferrousx-http/src/server.rs"
+        grep -q '"/FPDatabase"' "${FERROUSX_SRC_DIR}/crates/ferrousx-http/src/server.rs" || sed -i 's#norm_path == "/phpadmin"#norm_path == "/FPDatabase" || norm_path == "/fpdatabase" || norm_path == "/phpadmin"#; s#norm_path.starts_with("/phpadmin/")#norm_path.starts_with("/FPDatabase/") || norm_path.starts_with("/fpdatabase/") || norm_path.starts_with("/phpadmin/")#' "${FERROUSX_SRC_DIR}/crates/ferrousx-http/src/server.rs"
         if grep -q 'mut stream: up_stream,' "${FERROUSX_SRC_DIR}/crates/ferrousx-http/src/server.rs"; then
           echo -e "${CYAN}[*] Applying compatibility patch: fixing struct pattern mutability in upstream ferrousx-http/src/server.rs...${NC}"
           sed -i 's/mut stream: up_stream,/stream: mut up_stream,/g' "${FERROUSX_SRC_DIR}/crates/ferrousx-http/src/server.rs"
@@ -732,17 +733,17 @@ else
           }
           /phpMyAdmin Proxy  : http:\/\/<Server-IP>\/phpadmin\// {
             print "    let vps_host = resolve_vps_public_host(&file_env);"
-            print "    println!(\" • phpMyAdmin Proxy  : http://{vps_host}/phpadmin/ (backend 127.0.0.1:888)\");"
+            print "    println!(\" • FPSql & Database  : http://{vps_host}/FPDatabase/ (backend 127.0.0.1:888)\");"
             next
           }
           /Khởi động lại phpMyAdmin nội bộ \(127\.0\.0\.1:888\)/ {
             print "        let pma_host = resolve_vps_public_host(&load_default_env_map());"
-            print "        let pma_label = format!(\"Khởi động lại phpMyAdmin ({pma_host}/phpadmin/)\");"
+            print "        let pma_label = format!(\"Khởi động lại FPSql & Database ({pma_host}/FPDatabase/)\");"
             print "        println!(\"\\x1b[1;36m║\\x1b[0m  \\x1b[1;33m[5]\\x1b[0m {:<61} \\x1b[1;36m║\\x1b[0m\", pma_label);"
             next
           }
           /Đã khởi động lại ferrous-pma\.service \(127\.0\.0\.1:888\)!/ {
-            print "                        \"\\x1b[1;32m✓ Đã khởi động lại ferrous-pma.service -> http://{}/phpadmin/\\x1b[0m\","
+            print "                        \"\\x1b[1;32m✓ Đã khởi động lại ferrous-pma.service -> http://{}/FPDatabase/\\x1b[0m\","
             print "                        resolve_vps_public_host(&load_default_env_map())"
             next
           }
@@ -1241,10 +1242,10 @@ EOF_NGX_PHP
   if [ "$NGX_DEFAULT_TARGET" = "/etc/nginx/sites-available/default" ] || \
      { [ "$NGX_DEFAULT_TARGET" = "/etc/nginx/sites-available/ferrous-default.conf" ] && \
        head -n 1 /etc/nginx/sites-available/ferrous-default.conf 2>/dev/null | grep -q 'Managed by FerrousPanel' && \
-       { ! grep -q '/pgadmin/' /etc/nginx/sites-available/ferrous-default.conf 2>/dev/null || \
+       { ! grep -q 'FPDatabase' /etc/nginx/sites-available/ferrous-default.conf 2>/dev/null || \
          ! grep -q '/www/server/default' /etc/nginx/sites-available/ferrous-default.conf 2>/dev/null; }; }; then
     cat > /etc/nginx/sites-available/ferrous-default.conf <<'EOF_NGX_DEF'
-# Managed by FerrousPanel — Default catch-all vhost (/phpadmin/ /phpmyadmin/ /pgadmin/)
+# Managed by FerrousPanel — Default catch-all vhost (/FPDatabase/ /phpmyadmin/ /pgadmin/)
 server {
     listen 80 default_server;
     listen [::]:80 default_server;
@@ -1265,11 +1266,11 @@ server {
         try_files $uri =404;
     }
 
-    location ~ ^/(phpadmin|phpmyadmin|pgadmin)$ {
+    location ~* ^/(FPDatabase|FPbatase|phpadmin|phpmyadmin|pgadmin)$ {
         return 301 $scheme://$http_host$uri/;
     }
 
-    location ~ ^/(phpadmin|phpmyadmin|pgadmin)/ {
+    location ~* ^/(FPDatabase|FPbatase|phpadmin|phpmyadmin|pgadmin)/ {
         proxy_pass http://127.0.0.1:888;
     }
 
@@ -1427,7 +1428,7 @@ else
   echo -e "  Internet Panel URL: ${BOLD}http://${CUSTOM_DOMAIN:-${VPS_PUBLIC_IP}}:${PANEL_PORT}${SECURITY_ENTRANCE}${NC}"
   echo -e "  Internal Panel URL: http://${VPS_LOCAL_IP}:${PANEL_PORT}${SECURITY_ENTRANCE}"
   echo -e "  Panel HTTPS / SSL : Run '${BOLD}sudo fp ssl ${CUSTOM_DOMAIN:-<panel-domain>}${NC}' (or 'sudo fp 18') to enable HTTPS on port :${PANEL_PORT}"
-  echo -e "  Rust SQL Admin    : http://${CUSTOM_DOMAIN:-${VPS_PUBLIC_IP}}/phpadmin/ | Myphpadmin: http://${CUSTOM_DOMAIN:-${VPS_PUBLIC_IP}}/phpmyadmin/"
+  echo -e "  FPSql & Database  : http://${CUSTOM_DOMAIN:-${VPS_PUBLIC_IP}}/FPDatabase/ | Myphpadmin: http://${CUSTOM_DOMAIN:-${VPS_PUBLIC_IP}}/phpmyadmin/ | pgAdmin 4: http://${CUSTOM_DOMAIN:-${VPS_PUBLIC_IP}}/pgadmin/"
 fi
 echo -e "  Admin Username    : ${BOLD}${ADMIN_USER}${NC}"
 if [ -n "${GENERATED_PASS}" ] && [[ "${GENERATED_PASS}" != "(already"* ]]; then

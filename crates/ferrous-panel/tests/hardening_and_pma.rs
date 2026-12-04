@@ -197,9 +197,19 @@ fn pure_rust_sqlite_and_phpadmin_api_roundtrip() -> Result<()> {
         let (_cfg, state, password) = setup_test_state(&ws)?;
         let app = init_service(App::new().configure(move |cfg| configure_app(cfg, state))).await;
 
-        // 1. Login via /phpadmin/api/auth/login
+        // 1. Login via canonical /FPDatabase/api/auth/login (and verify legacy /phpadmin/api/health alias stays alive)
+        let legacy_health_req = TestRequest::get().uri("/phpadmin/api/health").to_request();
+        let legacy_health_resp = try_call_service(&app, legacy_health_req)
+            .await
+            .map_err(|e| anyhow::anyhow!("legacy /phpadmin/api/health failed: {e}"))?;
+        ensure_eq(
+            &legacy_health_resp.status(),
+            &StatusCode::OK,
+            "legacy /phpadmin/api/health status",
+        )?;
+
         let login_req = TestRequest::post()
-            .uri("/phpadmin/api/auth/login")
+            .uri("/FPDatabase/api/auth/login")
             .set_json(json!({
                 "username": "admin_ferrous",
                 "password": password,
@@ -209,7 +219,7 @@ fn pure_rust_sqlite_and_phpadmin_api_roundtrip() -> Result<()> {
         let login_resp = try_call_service(&app, login_req)
             .await
             .map_err(|e| anyhow::anyhow!("login failed: {e}"))?;
-        ensure_eq(&login_resp.status(), &StatusCode::OK, "pma login status")?;
+        ensure_eq(&login_resp.status(), &StatusCode::OK, "fpdatabase login status")?;
         let login_body: Value = serde_json::from_slice(&read_body_bytes(login_resp.into_body()).await?)?;
         let token = login_body["token"]
             .as_str()
@@ -217,21 +227,21 @@ fn pure_rust_sqlite_and_phpadmin_api_roundtrip() -> Result<()> {
             .to_string();
         let auth_hdr = format!("Bearer {token}");
 
-        // 2. Embedded Pure-Rust FerrousAdmin UI renders on /phpadmin/
-        let ui_req = TestRequest::get().uri("/phpadmin/").to_request();
+        // 2. Embedded Pure-Rust FPSql & Database UI renders on /FPDatabase/
+        let ui_req = TestRequest::get().uri("/FPDatabase/").to_request();
         let ui_resp = try_call_service(&app, ui_req)
             .await
-            .map_err(|e| anyhow::anyhow!("phpadmin ui failed: {e}"))?;
-        ensure_eq(&ui_resp.status(), &StatusCode::OK, "phpadmin html status")?;
+            .map_err(|e| anyhow::anyhow!("FPDatabase ui failed: {e}"))?;
+        ensure_eq(&ui_resp.status(), &StatusCode::OK, "FPDatabase html status")?;
         let ui_html = String::from_utf8_lossy(&read_body_bytes(ui_resp.into_body()).await?).to_string();
         ensure(
-            ui_html.contains("FerrousAdmin"),
-            "expected FerrousAdmin HTML UI on /phpadmin/",
+            ui_html.contains("FerrousAdmin") && ui_html.contains("/FPDatabase/api"),
+            "expected FerrousAdmin HTML UI on /FPDatabase/",
         )?;
 
-        // 3. Create Pure-Rust SQLite 3 database via /phpadmin/api/databases
+        // 3. Create Pure-Rust SQLite 3 database via /FPDatabase/api/databases
         let create_req = TestRequest::post()
-            .uri("/phpadmin/api/databases")
+            .uri("/FPDatabase/api/databases")
             .insert_header((header::AUTHORIZATION, auth_hdr.clone()))
             .set_json(json!({
                 "name": "app_store_db",
@@ -257,9 +267,9 @@ fn pure_rust_sqlite_and_phpadmin_api_roundtrip() -> Result<()> {
             .context("expected created sqlite database id")?
             .to_string();
 
-        // 4. Execute SQL DDL + INSERT via /phpadmin/api/databases/{id}/query
+        // 4. Execute SQL DDL + INSERT via /FPDatabase/api/databases/{id}/query
         let ddl_req = TestRequest::post()
-            .uri(&format!("/phpadmin/api/databases/{db_id}/query"))
+            .uri(&format!("/FPDatabase/api/databases/{db_id}/query"))
             .insert_header((header::AUTHORIZATION, auth_hdr.clone()))
             .set_json(json!({
                 "query": "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL); INSERT INTO users (email) VALUES ('alice@ferrous.local');"
@@ -272,9 +282,9 @@ fn pure_rust_sqlite_and_phpadmin_api_roundtrip() -> Result<()> {
         let ddl_json: Value = serde_json::from_slice(&read_body_bytes(ddl_resp.into_body()).await?)?;
         ensure_eq(&ddl_json["success"], &Value::Bool(true), "ddl success")?;
 
-        // 5. Browse paginated rows via /phpadmin/api/databases/{id}/tables/users/rows
+        // 5. Browse paginated rows via /FPDatabase/api/databases/{id}/tables/users/rows
         let browse_req = TestRequest::get()
-            .uri(&format!("/phpadmin/api/databases/{db_id}/tables/users/rows?limit=50&offset=0"))
+            .uri(&format!("/FPDatabase/api/databases/{db_id}/tables/users/rows?limit=50&offset=0"))
             .insert_header((header::AUTHORIZATION, auth_hdr.clone()))
             .to_request();
         let browse_resp = try_call_service(&app, browse_req)
@@ -290,7 +300,7 @@ fn pure_rust_sqlite_and_phpadmin_api_roundtrip() -> Result<()> {
 
         // 6. Export raw SQL attachment via ?download=1
         let export_req = TestRequest::get()
-            .uri(&format!("/phpadmin/api/databases/{db_id}/export?download=1"))
+            .uri(&format!("/FPDatabase/api/databases/{db_id}/export?download=1"))
             .insert_header((header::AUTHORIZATION, auth_hdr.clone()))
             .to_request();
         let export_resp = try_call_service(&app, export_req)
@@ -312,9 +322,9 @@ fn pure_rust_sqlite_and_phpadmin_api_roundtrip() -> Result<()> {
             "expected dumped SQL to contain inserted row",
         )?;
 
-        // 7. Import raw UTF-8 SQL directly (non-JSON body) via /phpadmin/api/databases/{id}/import
+        // 7. Import raw UTF-8 SQL directly (non-JSON body) via /FPDatabase/api/databases/{id}/import
         let import_req = TestRequest::post()
-            .uri(&format!("/phpadmin/api/databases/{db_id}/import"))
+            .uri(&format!("/FPDatabase/api/databases/{db_id}/import"))
             .insert_header((header::AUTHORIZATION, auth_hdr))
             .insert_header((header::CONTENT_TYPE, "application/sql"))
             .set_payload("INSERT INTO users (email) VALUES ('bob@ferrous.local');")
@@ -688,12 +698,32 @@ fn dual_mode_custom_phpadmin_and_official_phpmyadmin_routes() -> Result<()> {
         let (_cfg, state, password) = setup_test_state(&ws)?;
         let app = init_service(App::new().configure(move |cfg| configure_app(cfg, state))).await;
 
-        // 1. /phpadmin/ serves Pure-Rust FPSql & Database (FerrousAdmin) with switchers to /phpmyadmin/ and /pgadmin/
-        let custom_req = TestRequest::get().uri("/phpadmin/").to_request();
+        // 1a. /FPDatabase, /fpdatabase/, /FPbatase, and legacy /phpadmin/ redirect (302) to canonical /FPDatabase/ preserving query
+        for (alias_uri, expected_loc) in [
+            ("/FPDatabase", "/FPDatabase/"),
+            ("/fpdatabase/", "/FPDatabase/"),
+            ("/FPbatase?db=app_db", "/FPDatabase/?db=app_db"),
+            ("/phpadmin/?db=app_db", "/FPDatabase/?db=app_db"),
+        ] {
+            let r_req = TestRequest::get().uri(alias_uri).to_request();
+            let r_resp = try_call_service(&app, r_req)
+                .await
+                .map_err(|e| anyhow::anyhow!("GET {alias_uri} failed: {e}"))?;
+            ensure_eq(&r_resp.status(), &StatusCode::FOUND, "FPDatabase alias redirect")?;
+            let r_loc = r_resp
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            ensure_eq(&r_loc, &expected_loc, "FPDatabase alias Location")?;
+        }
+
+        // 1b. /FPDatabase/ serves Pure-Rust FPSql & Database (FerrousAdmin) with switchers to /phpmyadmin/ and /pgadmin/
+        let custom_req = TestRequest::get().uri("/FPDatabase/").to_request();
         let custom_resp = try_call_service(&app, custom_req)
             .await
-            .map_err(|e| anyhow::anyhow!("GET /phpadmin/ failed: {e}"))?;
-        ensure_eq(&custom_resp.status(), &StatusCode::OK, "/phpadmin/ status")?;
+            .map_err(|e| anyhow::anyhow!("GET /FPDatabase/ failed: {e}"))?;
+        ensure_eq(&custom_resp.status(), &StatusCode::OK, "/FPDatabase/ status")?;
         let custom_html =
             String::from_utf8_lossy(&read_body_bytes(custom_resp.into_body()).await?).to_string();
         ensure(
@@ -701,7 +731,7 @@ fn dual_mode_custom_phpadmin_and_official_phpmyadmin_routes() -> Result<()> {
                 && custom_html.contains("FPSql &amp; Database")
                 && custom_html.contains("/phpmyadmin/")
                 && custom_html.contains("/pgadmin/"),
-            "expected /phpadmin/ to render FPSql & Database with switcher links to /phpmyadmin/ and /pgadmin/",
+            "expected /FPDatabase/ to render FPSql & Database with switcher links to /phpmyadmin/ and /pgadmin/",
         )?;
 
         // 2. /phpmyadmin redirects (302) to /phpmyadmin/
@@ -717,7 +747,7 @@ fn dual_mode_custom_phpadmin_and_official_phpmyadmin_routes() -> Result<()> {
             .unwrap_or("");
         ensure_eq(&loc, &"/phpmyadmin/", "/phpmyadmin Location header")?;
 
-        // 3. /phpmyadmin/ renders either Official phpMyAdmin proxy or Dual-Mode Launcher with switcher back to /phpadmin/
+        // 3. /phpmyadmin/ renders either Official phpMyAdmin proxy or Dual-Mode Launcher with switcher back to /FPDatabase/
         let off_req = TestRequest::get().uri("/phpmyadmin/").to_request();
         let off_resp = try_call_service(&app, off_req)
             .await
@@ -731,9 +761,9 @@ fn dual_mode_custom_phpadmin_and_official_phpmyadmin_routes() -> Result<()> {
             String::from_utf8_lossy(&read_body_bytes(off_resp.into_body()).await?).to_string();
         if off_status == StatusCode::OK {
             ensure(
-                off_html.contains("/phpadmin/")
+                off_html.contains("/FPDatabase/")
                     && (off_html.contains("Myphpadmin") || off_html.contains("phpMyAdmin")),
-                "expected /phpmyadmin/ HTML to reference Myphpadmin and switcher to /phpadmin/",
+                "expected /phpmyadmin/ HTML to reference Myphpadmin and switcher to /FPDatabase/",
             )?;
             ensure(
                 !off_html.contains("phpMyAdmin Chính thức"),
@@ -780,7 +810,7 @@ fn dual_mode_custom_phpadmin_and_official_phpmyadmin_routes() -> Result<()> {
         )?;
         ensure_eq(
             &status_json["customPanelUrl"].as_str(),
-            &Some("/phpadmin/"),
+            &Some("/FPDatabase/"),
             "customPanelUrl",
         )?;
         ensure(
@@ -823,8 +853,8 @@ fn dual_mode_custom_phpadmin_and_official_phpmyadmin_routes() -> Result<()> {
                 String::from_utf8_lossy(&read_body_bytes(pga_ui_resp.into_body()).await?)
                     .to_string();
             ensure(
-                pga_html.contains("pgAdmin") && pga_html.contains("/phpadmin/"),
-                "expected /pgadmin/ launcher to reference pgAdmin and /phpadmin/",
+                pga_html.contains("pgAdmin") && pga_html.contains("/FPDatabase/"),
+                "expected /pgadmin/ launcher to reference pgAdmin and /FPDatabase/",
             )?;
         }
 
@@ -849,7 +879,7 @@ fn dual_mode_custom_phpadmin_and_official_phpmyadmin_routes() -> Result<()> {
         )?;
         ensure_eq(
             &pga_json["customPanelUrl"].as_str(),
-            &Some("/phpadmin/"),
+            &Some("/FPDatabase/"),
             "pgadmin customPanelUrl",
         )?;
         ensure(
@@ -860,8 +890,9 @@ fn dual_mode_custom_phpadmin_and_official_phpmyadmin_routes() -> Result<()> {
             "expected pgAdmin displayName to start with 'pgAdmin'",
         )?;
 
-        // 6. Verify forward_pgadmin_http_stream strips fp_sso, preserves multiple Set-Cookie headers,
-        //    normalizes CSP frame-ancestors, and decodes chunked HTML with switcher badge.
+        // 6. Verify forward_pgadmin_http_stream strips fp_sso, coalesces multiple HTTP/2 `cookie:` headers
+        //    with `; ` (preventing Gunicorn comma-joining 401 on /pgadmin/preferences/get_all),
+        //    preserves multiple Set-Cookie headers, normalizes CSP frame-ancestors, and injects /FPDatabase/ badge.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let mock_port = listener.local_addr()?.port();
         let server_task = tokio::spawn(async move {
@@ -892,6 +923,8 @@ fn dual_mode_custom_phpadmin_and_official_phpmyadmin_routes() -> Result<()> {
             .uri(&format!("/pgadmin/browser/?fp_sso={token}&ver=91800"))
             .insert_header(("Host", "panel.example.com:8443"))
             .insert_header(("X-Forwarded-Proto", "https"))
+            .append_header(("cookie", format!("fp_admin_token={token}")))
+            .append_header(("cookie", "pga4_session=test-session-918"))
             .to_http_request();
         let proxied_resp = ferrous_panel::pma_web::forward_pgadmin_http_stream(
             client_stream,
@@ -913,6 +946,18 @@ fn dual_mode_custom_phpadmin_and_official_phpmyadmin_routes() -> Result<()> {
                 && raw_forwarded.contains("X-Forwarded-Proto: https\r\n"),
             "expected X-Script-Name and X-Forwarded-Proto headers forwarded to Gunicorn",
         )?;
+        let expected_cookie_line =
+            format!("Cookie: fp_admin_token={token}; pga4_session=test-session-918\r\n");
+        ensure(
+            raw_forwarded.contains(&expected_cookie_line)
+                && !raw_forwarded.contains("Content-Length: 0\r\n"),
+            "expected split HTTP/2 cookie headers coalesced into single RFC 6265 Cookie header without Content-Length: 0 on GET",
+        )?;
+        let cookie_line_count = raw_forwarded
+            .lines()
+            .filter(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+            .count();
+        ensure_eq(&cookie_line_count, &1usize, "single coalesced Cookie header line")?;
 
         let csp_hdr = proxied_resp
             .headers()
@@ -945,8 +990,8 @@ fn dual_mode_custom_phpadmin_and_official_phpmyadmin_routes() -> Result<()> {
             String::from_utf8_lossy(&read_body_bytes(proxied_resp.into_body()).await?).to_string();
         ensure(
             proxied_html.contains("pgAdmin 4 v9.18 Ready")
-                && proxied_html.contains("FPSql &amp; Database (/phpadmin/)"),
-            "expected decoded chunked HTML and /phpadmin/ quick-switch badge",
+                && proxied_html.contains("FPSql &amp; Database (/FPDatabase/)"),
+            "expected decoded chunked HTML and /FPDatabase/ quick-switch badge",
         )?;
 
         Ok(())

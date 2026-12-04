@@ -44,6 +44,10 @@ fn is_public_api_route(method: &Method, path: &str) -> bool {
         && matches!(
             path,
             "/api/health"
+                | "/FPDatabase/api/health"
+                | "/fpdatabase/api/health"
+                | "/FPbatase/api/health"
+                | "/fpbatase/api/health"
                 | "/phpadmin/api/health"
                 | "/phpmyadmin/api/health"
                 | "/pgadmin/api/health"
@@ -52,6 +56,10 @@ fn is_public_api_route(method: &Method, path: &str) -> bool {
             && matches!(
                 path,
                 "/api/auth/login"
+                    | "/FPDatabase/api/auth/login"
+                    | "/fpdatabase/api/auth/login"
+                    | "/FPbatase/api/auth/login"
+                    | "/fpbatase/api/auth/login"
                     | "/phpadmin/api/auth/login"
                     | "/phpmyadmin/api/auth/login"
                     | "/pgadmin/api/auth/login"

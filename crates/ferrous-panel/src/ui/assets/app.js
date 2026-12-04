@@ -916,7 +916,7 @@ function renderShell() {
         <nav class="nav-scroll" aria-label="${esc(t('Điều hướng chính', 'Main navigation'))}">${navHtml}</nav>
         <div class="sidebar-foot">
           <div class="sidebar-mobile-actions">
-            <a class="btn btn-sm" href="/phpadmin/${state.token ? `?fp_sso=${encodeURIComponent(state.token)}` : ''}" target="_blank" rel="noopener">FPSql &amp; Database</a>
+            <a class="btn btn-sm" href="/FPDatabase/${state.token ? `?fp_sso=${encodeURIComponent(state.token)}` : ''}" target="_blank" rel="noopener">FPSql &amp; Database</a>
             <button type="button" class="btn btn-sm" id="sidebar-lang-btn">${esc(langBtnLabel)}</button>
             <button type="button" class="btn btn-sm" id="sidebar-theme-btn">${esc(isDark ? t('Giao diện sáng', 'Light Theme') : t('Giao diện tối', 'Dark Theme'))}</button>
           </div>
@@ -945,7 +945,7 @@ function renderShell() {
           </div>
           <div class="topbar-actions">
             <button type="button" class="btn btn-sm hide-mobile" id="topbar-cmdk-btn" title="${esc(t('Chuyển nhanh phân hệ', 'Quick Jump'))}">${esc(t('Chuyển nhanh', 'Jump'))} <span class="kbd-hint">Ctrl+K</span></button>
-            <a class="btn btn-sm hide-mobile" href="/phpadmin/${state.token ? `?fp_sso=${encodeURIComponent(state.token)}` : ''}" target="_blank" rel="noopener">FPSql &amp; Database</a>
+            <a class="btn btn-sm hide-mobile" href="/FPDatabase/${state.token ? `?fp_sso=${encodeURIComponent(state.token)}` : ''}" target="_blank" rel="noopener">FPSql &amp; Database</a>
             <button type="button" class="btn btn-sm mono" id="lang-toggle-btn" title="${esc(t('Switch to English', 'Chuyển sang Tiếng Việt'))}">${esc(langCompactLabel)}</button>
             <button type="button" class="btn btn-sm" id="topbar-refresh-btn">${esc(t('Làm mới', 'Refresh'))}</button>
             <button type="button" class="btn btn-sm hide-mobile" id="theme-toggle-btn">${esc(isDark ? t('Giao diện sáng', 'Light Theme') : t('Giao diện tối', 'Dark Theme'))}</button>

@@ -1229,6 +1229,146 @@ fn files_safepath_crud_and_anti_zip_slip() -> Result<()> {
             .and_then(|n| n["id"].as_str())
             .map(str::to_string);
 
+        // 4b. File Manager v2.0: Download, Chmod, Duplicate (Copy), and Move
+        let dl_req = TestRequest::get()
+            .uri(&format!("/api/files/{app_id}/{hello_id}/download"))
+            .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
+            .to_request();
+        let dl_resp = try_call_service(&app, dl_req)
+            .await
+            .map_err(|e| anyhow::anyhow!("download file failed: {e}"))?;
+        ensure_eq(&dl_resp.status(), &StatusCode::OK, "GET /files/{app_id}/{file_id}/download")?;
+        let dl_disp = dl_resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        ensure(
+            dl_disp.contains("attachment; filename=\"hello.txt\""),
+            "expected attachment Content-Disposition on download",
+        )?;
+        let dl_bytes = to_bytes(dl_resp.into_body())
+            .await
+            .map_err(|e| anyhow::anyhow!("download body error: {e}"))?;
+        ensure_eq(&dl_bytes.as_ref(), &b"pure-rust".as_slice(), "downloaded file bytes")?;
+
+        // Symlink download must be rejected by SafePath
+        let symlink_dl_req = TestRequest::get()
+            .uri(&format!("/api/files/{app_id}/{link_id}/download"))
+            .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
+            .to_request();
+        let symlink_dl_resp = try_call_service(&app, symlink_dl_req)
+            .await
+            .map_err(|e| anyhow::anyhow!("symlink download req failed: {e}"))?;
+        ensure(
+            symlink_dl_resp.status() == StatusCode::BAD_REQUEST
+                || symlink_dl_resp.status() == StatusCode::FORBIDDEN,
+            "symlink download rejected",
+        )?;
+
+        // Chmod hello.txt to 0750
+        let chmod_req = TestRequest::post()
+            .uri(&format!("/api/files/{app_id}/{hello_id}/chmod"))
+            .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
+            .set_json(json!({
+                "permissions": "0750",
+                "recursive": false,
+                "dir": "/"
+            }))
+            .to_request();
+        let chmod_resp = try_call_service(&app, chmod_req)
+            .await
+            .map_err(|e| anyhow::anyhow!("chmod failed: {e}"))?;
+        ensure_eq(&chmod_resp.status(), &StatusCode::OK, "POST /files/{app_id}/{file_id}/chmod")?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(site_root.join("hello.txt"))?
+                .permissions()
+                .mode()
+                & 0o777;
+            ensure_eq(&mode, &0o750u32, "hello.txt octal mode updated to 0750")?;
+        }
+
+        // Duplicate hello.txt in "/" -> creates hello-copy.txt, then move hello-copy.txt into "/dist"
+        let dup_req = TestRequest::post()
+            .uri(&format!("/api/files/{app_id}/transfer"))
+            .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
+            .set_json(json!({
+                "fileIds": [hello_id.clone()],
+                "targetDir": "/",
+                "operation": "copy",
+                "currentDir": "/"
+            }))
+            .to_request();
+        let dup_resp = try_call_service(&app, dup_req)
+            .await
+            .map_err(|e| anyhow::anyhow!("duplicate transfer failed: {e}"))?;
+        ensure_eq(&dup_resp.status(), &StatusCode::OK, "POST /files/{app_id}/transfer (copy)")?;
+        ensure(
+            site_root.join("hello-copy.txt").is_file(),
+            "same-dir copy must auto-suffix hello-copy.txt",
+        )?;
+        let dup_nodes: Value = serde_json::from_slice(
+            &to_bytes(dup_resp.into_body())
+                .await
+                .map_err(|e| anyhow::anyhow!("dup body error: {e}"))?,
+        )?;
+        let dup_arr = dup_nodes.as_array().context("dup nodes array")?;
+        let copy_id = dup_arr
+            .iter()
+            .find(|n| n["name"].as_str() == Some("hello-copy.txt"))
+            .and_then(|n| n["id"].as_str())
+            .context("expected hello-copy.txt node id")?
+            .to_string();
+        let dist_id = dup_arr
+            .iter()
+            .find(|n| n["name"].as_str() == Some("dist"))
+            .and_then(|n| n["id"].as_str())
+            .context("expected dist folder node id")?
+            .to_string();
+
+        // Moving folder /dist into /dist/sub must be rejected (anti-self-move)
+        std::fs::create_dir_all(site_root.join("dist/sub"))?;
+        let self_move_req = TestRequest::post()
+            .uri(&format!("/api/files/{app_id}/transfer"))
+            .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
+            .set_json(json!({
+                "fileIds": [dist_id],
+                "targetDir": "/dist/sub",
+                "operation": "move",
+                "currentDir": "/"
+            }))
+            .to_request();
+        let self_move_resp = try_call_service(&app, self_move_req)
+            .await
+            .map_err(|e| anyhow::anyhow!("self move req failed: {e}"))?;
+        ensure_eq(
+            &self_move_resp.status(),
+            &StatusCode::BAD_REQUEST,
+            "moving directory into its own subdirectory rejected",
+        )?;
+
+        // Move hello-copy.txt into /dist
+        let move_req = TestRequest::post()
+            .uri(&format!("/api/files/{app_id}/transfer"))
+            .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
+            .set_json(json!({
+                "fileIds": [copy_id],
+                "targetDir": "/dist",
+                "operation": "move",
+                "currentDir": "/"
+            }))
+            .to_request();
+        let move_resp = try_call_service(&app, move_req)
+            .await
+            .map_err(|e| anyhow::anyhow!("move transfer failed: {e}"))?;
+        ensure_eq(&move_resp.status(), &StatusCode::OK, "POST /files/{app_id}/transfer (move)")?;
+        ensure(
+            !site_root.join("hello-copy.txt").exists()
+                && site_root.join("dist/hello-copy.txt").is_file(),
+            "hello-copy.txt moved into /dist",
+        )?;
+
         // Batch-delete symlink + hello.txt (+ index.html if present)
         let mut batch_ids = vec![link_id, hello_id];
         if let Some(id) = idx_id {

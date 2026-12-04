@@ -12,13 +12,37 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+pub const CUSTOM_FPSQL_URL: &str = "/FPDatabase/";
+
+/// Joins multiple `cookie` header fields (as sent over HTTP/2 per RFC 9113 §8.2.3)
+/// into a single RFC 6265 `; `-delimited `Cookie` header value before forwarding
+/// over HTTP/1.1 to Gunicorn (`pgAdmin 4`) or PHP (`Myphpadmin`).
+fn coalesce_http_cookies(headers: &actix_web::http::header::HeaderMap) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for (hname, hval) in headers {
+        if hname.as_str().eq_ignore_ascii_case("cookie") {
+            if let Ok(v) = hval.to_str() {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() && !trimmed.contains('\r') && !trimmed.contains('\n') {
+                    parts.push(trimmed);
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
 const FERROUS_ADMIN_HTML: &str = r##"<!DOCTYPE html>
 <html lang="vi" class="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="generator" content="FPSql &amp; Database (FerrousAdmin Pure-Rust)" />
-  <title>FPSql &amp; Database — Pure-Rust SQL Studio (/phpadmin/)</title>
+  <title>FPSql &amp; Database — Pure-Rust SQL Studio (/FPDatabase/)</title>
   <style>
     :root {
       --bg: #090d16;
@@ -271,9 +295,14 @@ const FERROUS_ADMIN_HTML: &str = r##"<!DOCTYPE html>
   <script>
     (function () {
       const path = window.location.pathname || '/';
-      const apiBase = path.startsWith('/phpadmin')
+      const lowerPath = path.toLowerCase();
+      const apiBase = lowerPath.startsWith('/fpdatabase')
+        ? '/FPDatabase/api'
+        : lowerPath.startsWith('/fpbatase')
+        ? '/FPbatase/api'
+        : lowerPath.startsWith('/phpadmin')
         ? '/phpadmin/api'
-        : path.startsWith('/phpmyadmin')
+        : lowerPath.startsWith('/phpmyadmin')
         ? '/phpmyadmin/api'
         : '/api';
       const urlParams = new URLSearchParams(window.location.search || '');
@@ -628,7 +657,7 @@ const FERROUS_ADMIN_HTML: &str = r##"<!DOCTYPE html>
           }
           el.innerHTML =
             '<div class="card">' +
-            '<h3 style="margin:0 0 10px;font-size:14px;">Cấu hình MariaDB / MySQL (50-server.cnf) &amp; FerrousAdmin (/phpadmin/)</h3>' +
+            '<h3 style="margin:0 0 10px;font-size:14px;">Cấu hình MariaDB / MySQL (50-server.cnf) &amp; FPSql &amp; Database (/FPDatabase/)</h3>' +
             '<div class="grid-2" style="margin-bottom:12px;">' +
             '<div><label>Phiên bản Engine</label><input value="' + esc(mysqlConfig.mysqlVersion || '') + '" readonly /></div>' +
             '<div><label>Unix Socket</label><input value="' + esc(mysqlConfig.socketPath || '/run/mysqld/mysqld.sock') + '" readonly /></div>' +
@@ -1159,7 +1188,22 @@ const FERROUS_ADMIN_HTML: &str = r##"<!DOCTYPE html>
 </body>
 </html>"##;
 
-/// Serves the standalone Pure-Rust FerrousAdmin SQL Studio (Panel custom DB UI) at `/phpadmin` and `/phpadmin/`.
+/// Redirects `/FPDatabase`, `/fpdatabase`, `/FPbatase`, and legacy `/phpadmin` to canonical `/FPDatabase/`
+/// while preserving any query string (`?fp_sso=...&db=...`).
+pub async fn redirect_fpdatabase_slash(req: HttpRequest) -> HttpResponse {
+    let qs = req.query_string();
+    let loc = if qs.is_empty() {
+        CUSTOM_FPSQL_URL.to_string()
+    } else {
+        format!("{CUSTOM_FPSQL_URL}?{qs}")
+    };
+    HttpResponse::Found()
+        .insert_header(("Location", loc))
+        .insert_header(("Cache-Control", "no-store"))
+        .finish()
+}
+
+/// Serves the standalone Pure-Rust FPSql & Database Studio at `/FPDatabase/`.
 pub async fn serve_ferrous_admin(_req: HttpRequest) -> HttpResponse {
     let pma_label = format!("Myphpadmin {}", detect_installed_pma_version());
     let body = FERROUS_ADMIN_HTML.replace("__PMA_DISPLAY_NAME__", &pma_label);
@@ -1248,7 +1292,7 @@ pub async fn get_official_phpmyadmin_status() -> OfficialPhpMyAdminStatus {
         version,
         install_dir: OFFICIAL_PMA_DIR.to_string(),
         official_url: "/phpmyadmin/".to_string(),
-        custom_panel_url: "/phpadmin/".to_string(),
+        custom_panel_url: CUSTOM_FPSQL_URL.to_string(),
     }
 }
 
@@ -1850,7 +1894,7 @@ fn render_official_pma_launcher_html(version: &str) -> String {
     <p>FerrousPanel hỗ trợ song song cả hai trình quản trị CSDL trên mọi tên miền và IP:</p>
     <ul style="color:#cbd5e1;font-size:13.5px;line-height:1.7;padding-left:18px;margin:0 0 16px;">
       <li><strong>__PMA_NAME__</strong> tại <code>/phpmyadmin/</code> (tải trực tiếp từ <code>phpmyadmin.net</code>)</li>
-      <li><strong>FPSql &amp; Database (Pure-Rust SQL Studio)</strong> tại <code>/phpadmin/</code> (100% Pure Rust, siêu tốc)</li>
+      <li><strong>FPSql &amp; Database (Pure-Rust SQL Studio)</strong> tại <code>/FPDatabase/</code> (100% Pure Rust, siêu tốc)</li>
     </ul>
     <p style="margin-bottom:8px;">Hiện tại dịch vụ <code>__PMA_NAME__</code> chưa được kích hoạt trên máy chủ này. Bạn có thể bấm nút cài tự động bên dưới hoặc chạy lệnh cập nhật trên VPS:</p>
     <div class="code">sudo fp update</div>
@@ -1865,7 +1909,7 @@ fn render_official_pma_launcher_html(version: &str) -> String {
     </form>
     <div class="actions">
       <button type="button" class="btn btn-primary" id="btnInstallOfficial">Tải &amp; Kích hoạt __PMA_NAME__ ngay</button>
-      <a href="/phpadmin/" class="btn btn-blue">Mở FPSql &amp; Database (/phpadmin/) →</a>
+      <a href="/FPDatabase/" class="btn btn-blue">Mở FPSql &amp; Database (/FPDatabase/) →</a>
     </div>
   </div>
   <script>
@@ -2215,11 +2259,16 @@ pub async fn serve_official_phpmyadmin(
         }
     }
 
+    if let Some(joined_cookie) = coalesce_http_cookies(req.headers()) {
+        raw_req.extend_from_slice(format!("Cookie: {joined_cookie}\r\n").as_bytes());
+    }
+
     for (hname, hval) in req.headers() {
         let lower = hname.as_str().to_ascii_lowercase();
         if matches!(
             lower.as_str(),
             "host"
+                | "cookie"
                 | "connection"
                 | "transfer-encoding"
                 | "content-length"
@@ -2237,8 +2286,12 @@ pub async fn serve_official_phpmyadmin(
             }
         }
     }
-    raw_req.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
-    raw_req.extend_from_slice(&body);
+    if !body.is_empty() || !matches!(method, "GET" | "HEAD") {
+        raw_req.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+        raw_req.extend_from_slice(&body);
+    } else {
+        raw_req.extend_from_slice(b"\r\n");
+    }
 
     if tokio::time::timeout(Duration::from_secs(60), stream.write_all(&raw_req))
         .await
@@ -2367,9 +2420,9 @@ pub async fn serve_official_phpmyadmin(
         raw_body.to_vec()
     };
 
-    // Inject a subtle quick-switch pill in HTML pages so users can switch to Panel's custom FPSql & Database UI (/phpadmin/) anytime.
+    // Inject a subtle quick-switch pill in HTML pages so users can switch to Panel's custom FPSql & Database UI (/FPDatabase/) anytime.
     if is_html && method != "HEAD" {
-        let badge = b"<a href=\"/phpadmin/\" style=\"position:fixed;bottom:12px;right:12px;z-index:99999;background:#0f172a;color:#fb923c;border:1px solid #f97316;padding:6px 12px;border-radius:999px;font:600 12px system-ui,sans-serif;text-decoration:none;box-shadow:0 4px 14px rgba(0,0,0,.35)\">\xE2\x87\x84 FPSql &amp; Database (/phpadmin/)</a></body>";
+        let badge = b"<a href=\"/FPDatabase/\" style=\"position:fixed;bottom:12px;right:12px;z-index:99999;background:#0f172a;color:#fb923c;border:1px solid #f97316;padding:6px 12px;border-radius:999px;font:600 12px system-ui,sans-serif;text-decoration:none;box-shadow:0 4px 14px rgba(0,0,0,.35)\">\xE2\x87\x84 FPSql &amp; Database (/FPDatabase/)</a></body>";
         if let Some(pos) = decoded_body
             .windows(7)
             .rposition(|w| w.eq_ignore_ascii_case(b"</body>"))
@@ -2395,7 +2448,7 @@ pub const OFFICIAL_PGADMIN_PORT: u16 = 18890;
 /// Note: upstream `pgadmin4==9.19` on PyPI omitted `static/js/generated/*`, causing `#pg-spinner` to hang.
 pub const OFFICIAL_PGADMIN_DEFAULT_VERSION: &str = "9.18";
 pub const OFFICIAL_PGADMIN_WHEEL_SPEC: &str = "pgadmin4==9.18";
-pub const OFFICIAL_PGADMIN_CONFIG_MARKER: &str = "FerrousPanel-PgAdmin-Config-v3";
+pub const OFFICIAL_PGADMIN_CONFIG_MARKER: &str = "FerrousPanel-PgAdmin-Config-v4";
 
 static PGADMIN_REPAIR_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
     std::sync::OnceLock::new();
@@ -2451,7 +2504,7 @@ pub fn has_valid_pgadmin_frontend_bundles() -> bool {
 }
 
 /// Returns `true` when `/var/lib/pgadmin` has a healthy virtualenv with frontend bundles AND
-/// up-to-date `v3` `config_local.py`, `wsgi_pgadmin.py`, and `ferrous-pgadmin.service` files.
+/// up-to-date `v4` `config_local.py`, `wsgi_pgadmin.py`, and `ferrous-pgadmin.service` files.
 pub fn is_pgadmin_installation_healthy() -> bool {
     if !Path::new("/var/lib/pgadmin/venv/bin/gunicorn").is_file()
         || !has_valid_pgadmin_frontend_bundles()
@@ -2514,12 +2567,12 @@ pub async fn get_official_pgadmin_status() -> OfficialPgAdminStatus {
         version,
         install_dir: OFFICIAL_PGADMIN_REPO_DIR.to_string(),
         pgadmin_url: "/pgadmin/".to_string(),
-        custom_panel_url: "/phpadmin/".to_string(),
+        custom_panel_url: CUSTOM_FPSQL_URL.to_string(),
     }
 }
 
 fn render_pgadmin_config_local() -> &'static str {
-    r#"# FerrousPanel-PgAdmin-Config-v3 — Single-User SSO Mode behind Panel Session Guard
+    r#"# FerrousPanel-PgAdmin-Config-v4 — Single-User SSO Mode behind Panel Session Guard
 SERVER_MODE = False
 MASTER_PASSWORD_REQUIRED = False
 UPGRADE_CHECK_ENABLED = False
@@ -2532,6 +2585,10 @@ SESSION_DB_PATH = '/var/lib/pgadmin/data/sessions'
 STORAGE_DIR = '/var/lib/pgadmin/data/storage'
 COOKIE_DEFAULT_PATH = '/pgadmin'
 SESSION_COOKIE_PATH = '/pgadmin'
+SESSION_COOKIE_SECURE = False
+SESSION_COOKIE_SAMESITE = 'Lax'
+COOKIE_DEFAULT_SECURE = False
+COOKIE_DEFAULT_SAMESITE = 'Lax'
 ENHANCED_COOKIE_PROTECTION = False
 WTF_CSRF_SSL_STRICT = False
 PROXY_X_FOR_COUNT = 1
@@ -2579,7 +2636,7 @@ fn render_pgadmin_servers_json() -> String {
 }
 
 fn render_pgadmin_wsgi_py() -> &'static str {
-    r#"# FerrousPanel-PgAdmin-Config-v3
+    r#"# FerrousPanel-PgAdmin-Config-v4
 import os
 import sys
 
@@ -2604,7 +2661,7 @@ def application(environ, start_response):
 }
 
 fn render_pgadmin_bootstrap_py() -> &'static str {
-    r#"# FerrousPanel-PgAdmin-Config-v3
+    r#"# FerrousPanel-PgAdmin-Config-v4
 import importlib.util
 import os
 import shutil
@@ -3043,7 +3100,7 @@ fn render_official_pgadmin_launcher_html(version: &str, require_login_only: bool
     </form>
     <div class="actions">
       <button type="button" class="btn btn-primary" id="btnInstallPgAdmin" style="display:__INSTALL_DISPLAY__;">Clone &amp; Kích hoạt __PGA_NAME__ (1-Click)</button>
-      <a href="/phpadmin/" class="btn btn-blue">Mở FPSql &amp; Database (/phpadmin/) →</a>
+      <a href="/FPDatabase/" class="btn btn-blue">Mở FPSql &amp; Database (/FPDatabase/) →</a>
     </div>
   </div>
   <script>
@@ -3217,11 +3274,16 @@ pub async fn forward_pgadmin_http_stream(
     raw_req.extend_from_slice(format!("X-Forwarded-Proto: {scheme}\r\n").as_bytes());
     raw_req.extend_from_slice(format!("X-Forwarded-Host: {host}\r\n").as_bytes());
 
+    if let Some(joined_cookie) = coalesce_http_cookies(req.headers()) {
+        raw_req.extend_from_slice(format!("Cookie: {joined_cookie}\r\n").as_bytes());
+    }
+
     for (hname, hval) in req.headers() {
         let lower = hname.as_str().to_ascii_lowercase();
         if matches!(
             lower.as_str(),
             "host"
+                | "cookie"
                 | "connection"
                 | "transfer-encoding"
                 | "content-length"
@@ -3240,8 +3302,12 @@ pub async fn forward_pgadmin_http_stream(
             }
         }
     }
-    raw_req.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
-    raw_req.extend_from_slice(body);
+    if !body.is_empty() || !matches!(method, "GET" | "HEAD") {
+        raw_req.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+        raw_req.extend_from_slice(body);
+    } else {
+        raw_req.extend_from_slice(b"\r\n");
+    }
 
     if tokio::time::timeout(Duration::from_secs(60), stream.write_all(&raw_req))
         .await
@@ -3379,7 +3445,7 @@ pub async fn forward_pgadmin_http_stream(
     };
 
     if is_html && method != "HEAD" {
-        let badge = b"<a href=\"/phpadmin/\" style=\"position:fixed;bottom:12px;right:12px;z-index:99999;background:#0f172a;color:#fb923c;border:1px solid #f97316;padding:6px 12px;border-radius:999px;font:600 12px system-ui,sans-serif;text-decoration:none;box-shadow:0 4px 14px rgba(0,0,0,.35)\">\xE2\x87\x84 FPSql &amp; Database (/phpadmin/)</a></body>";
+        let badge = b"<a href=\"/FPDatabase/\" style=\"position:fixed;bottom:12px;right:12px;z-index:99999;background:#0f172a;color:#fb923c;border:1px solid #f97316;padding:6px 12px;border-radius:999px;font:600 12px system-ui,sans-serif;text-decoration:none;box-shadow:0 4px 14px rgba(0,0,0,.35)\">\xE2\x87\x84 FPSql &amp; Database (/FPDatabase/)</a></body>";
         if let Some(pos) = decoded_body
             .windows(7)
             .rposition(|w| w.eq_ignore_ascii_case(b"</body>"))

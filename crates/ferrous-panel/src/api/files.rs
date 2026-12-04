@@ -641,3 +641,167 @@ pub async fn clear_all_files(
         .json(nodes))
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadFileQuery {
+    #[serde(default)]
+    pub inline: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChmodNodeRequest {
+    pub permissions: String,
+    #[serde(default)]
+    pub recursive: bool,
+    #[serde(default)]
+    pub dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferNodesRequest {
+    pub file_ids: Vec<String>,
+    #[serde(default = "default_root_dir")]
+    pub target_dir: String,
+    #[serde(default)]
+    pub operation: String,
+    #[serde(default)]
+    pub current_dir: Option<String>,
+}
+
+/// `GET /api/files/{app_id}/{file_id}/download?inline=true` — streams/downloads a regular file inside `SafePath`.
+pub async fn download_file(
+    state: web::Data<AppState>,
+    path: web::Path<(String, String)>,
+    query: web::Query<DownloadFileQuery>,
+) -> Result<HttpResponse, PanelError> {
+    state.telemetry.record_request();
+    let _conn_guard = state.telemetry.connection_guard();
+
+    let (app_id, file_id) = path.into_inner();
+    let inline = query.into_inner().inline.unwrap_or(false);
+    let st = state.clone();
+    let (file_name, bytes) = web::block(move || {
+        files_mod::download_file_bytes(&app_id, &file_id, &st.modules, &st.config)
+    })
+    .await
+    .map_err(|_| PanelError::Internal("file download worker failed".to_string()))??;
+
+    let safe_disp_name: String = file_name
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"' && *c != '\\')
+        .collect();
+    let mime = mime_guess::from_path(&file_name).first_or_octet_stream();
+    let disposition = if inline {
+        format!("inline; filename=\"{safe_disp_name}\"")
+    } else {
+        format!("attachment; filename=\"{safe_disp_name}\"")
+    };
+
+    Ok(HttpResponse::Ok()
+        .content_type(mime.as_ref())
+        .insert_header(("Content-Disposition", disposition))
+        .insert_header(("Cache-Control", "no-store"))
+        .body(bytes))
+}
+
+/// `POST /api/files/{app_id}/{file_id}/chmod` — applies explicit octal permissions (`0600`..`0777`) to a file or directory.
+pub async fn chmod_node(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    path: web::Path<(String, String)>,
+    body: web::Json<ChmodNodeRequest>,
+) -> Result<HttpResponse, PanelError> {
+    state.telemetry.record_request();
+    let _conn_guard = state.telemetry.connection_guard();
+
+    let (app_id, file_id) = path.into_inner();
+    let payload = body.into_inner();
+    let audit_app = app_id.clone();
+    let audit_perm = payload.permissions.clone();
+    let st = state.clone();
+    let nodes = web::block(move || {
+        files_mod::chmod_node(
+            &app_id,
+            &file_id,
+            &payload.permissions,
+            payload.recursive,
+            payload.dir.as_deref(),
+            &st.modules,
+            &st.config,
+        )
+    })
+    .await
+    .map_err(|_| PanelError::Internal("chmod worker failed".to_string()))??;
+
+    let (actor, ip) = actor_and_ip(&req);
+    state.auth_store.append_audit_log(
+        Some(&actor),
+        &ip,
+        "files.chmod",
+        &format!("appId={audit_app} mode={audit_perm}"),
+    )?;
+    Ok(HttpResponse::Ok()
+        .insert_header(("Cache-Control", "no-store"))
+        .json(nodes))
+}
+
+/// `POST /api/files/{app_id}/transfer` — copies/duplicates or moves selected files/folders into `targetDir`.
+pub async fn transfer_nodes(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+    body: web::Json<TransferNodesRequest>,
+) -> Result<HttpResponse, PanelError> {
+    state.telemetry.record_request();
+    let _conn_guard = state.telemetry.connection_guard();
+
+    let app_id = path.into_inner();
+    let payload = body.into_inner();
+    let is_move = payload.operation.trim().eq_ignore_ascii_case("move");
+    let audit_app = app_id.clone();
+    let audit_op = if is_move { "move" } else { "copy" };
+    let audit_dst = payload.target_dir.clone();
+    let st = state.clone();
+
+    let (affected_rels, nodes) = web::block(move || {
+        files_mod::transfer_nodes(
+            &app_id,
+            &payload.file_ids,
+            &payload.target_dir,
+            is_move,
+            payload.current_dir.as_deref(),
+            &st.modules,
+            &st.config,
+        )
+    })
+    .await
+    .map_err(|_| PanelError::Internal("transfer files worker failed".to_string()))??;
+
+    crate::modules::apps::sync_app_runtime_after_file_change(
+        &audit_app,
+        &affected_rels,
+        is_move,
+        &state.modules,
+        &state.config,
+        &state.webserver,
+    )
+    .await;
+
+    let (actor, ip) = actor_and_ip(&req);
+    state.auth_store.append_audit_log(
+        Some(&actor),
+        &ip,
+        "files.transfer",
+        &format!(
+            "appId={audit_app} op={audit_op} target={audit_dst} count={}",
+            affected_rels.len()
+        ),
+    )?;
+    Ok(HttpResponse::Ok()
+        .insert_header(("Cache-Control", "no-store"))
+        .json(nodes))
+}
+
+

@@ -128,7 +128,7 @@ pub async fn dispatch_request(
     let server_tokens = bundle.master.server_tokens;
     let req_path = req.uri().path().to_string();
 
-    // 0. Global /phpadmin & /phpmyadmin reverse-proxy route (works on any Host or IP when enabled).
+    // 0. Global /FPDatabase, /phpmyadmin & /pgadmin reverse-proxy route (works on any Host or IP when enabled).
     if bundle.master.enable_phpmyadmin_route {
         if let Some(ref pma_upstream) = bundle.master.phpmyadmin_upstream {
             let raw_host = req
@@ -138,7 +138,21 @@ pub async fn dispatch_request(
                 .or_else(|| req.uri().host())
                 .unwrap_or("localhost")
                 .to_string();
-            if req_path == "/phpadmin" || req_path == "/phpmyadmin" || req_path == "/pgadmin" {
+            let lower_req_path = req_path.to_ascii_lowercase();
+            if matches!(
+                lower_req_path.as_str(),
+                "/fpdatabase" | "/fpbatase" | "/phpadmin"
+            ) {
+                let mut builder = Response::builder().status(StatusCode::MOVED_PERMANENTLY);
+                builder = builder.header(header::LOCATION, "/FPDatabase/");
+                if server_tokens {
+                    builder = builder.header(header::SERVER, "FerrousX");
+                }
+                if let Ok(resp) = builder.body(empty_body()) {
+                    return Ok(resp);
+                }
+            }
+            if req_path == "/phpmyadmin" || req_path == "/pgadmin" {
                 let target = format!("{req_path}/");
                 let mut builder = Response::builder().status(StatusCode::MOVED_PERMANENTLY);
                 if let Ok(hv) = HeaderValue::from_str(&target) {
@@ -151,7 +165,9 @@ pub async fn dispatch_request(
                     return Ok(resp);
                 }
             }
-            if req_path.starts_with("/phpadmin/")
+            if lower_req_path.starts_with("/fpdatabase/")
+                || lower_req_path.starts_with("/fpbatase/")
+                || lower_req_path.starts_with("/phpadmin/")
                 || req_path.starts_with("/phpmyadmin/")
                 || req_path.starts_with("/pgadmin/")
             {
@@ -1336,6 +1352,22 @@ async fn handle_reverse_proxy(
 
     if forwarded_headers {
         apply_forwarded_headers(&mut parts.headers, peer_addr, is_tls, host);
+    }
+
+    let cookie_parts: Vec<String> = parts
+        .headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if cookie_parts.len() > 1 {
+        parts.headers.remove(header::COOKIE);
+        if let Ok(hv) = HeaderValue::from_str(&cookie_parts.join("; ")) {
+            parts.headers.insert(header::COOKIE, hv);
+        }
     }
 
     let limited_body = Limited::new(incoming, bundle.master.max_body_bytes);

@@ -254,7 +254,7 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
       const q = [dbId, ssoTok ? `fp_sso=${ssoTok}` : ''].filter(Boolean).join('&');
       return {
         label: 'FPSql',
-        href: `/phpadmin/${q ? `?${q}` : ''}`,
+        href: `/FPDatabase/${q ? `?${q}` : ''}`,
       };
     }
     const q = [`db=${encodeURIComponent(appItem.linkedDbName)}`, ssoTok ? `fp_sso=${ssoTok}` : '']
@@ -1489,15 +1489,15 @@ function openDeployModal(container) {
 }
 
 // ============================================================================
-// 3. SAFEPATH FILE MANAGER (FULL PARITY: RENAME, COMPRESS, REMOTE DOWNLOAD, CHMOD)
+// 3. PRO SAFEPATH FILE MANAGER v2.0
 // ============================================================================
 export async function renderFiles(container, renderSeq = state.renderSeq) {
   const apps = await api('GET', '/api/apps', undefined, { noCache: true });
   if (!isActiveRender(renderSeq, 'files')) return;
   if (!Array.isArray(apps) || !apps.length) {
     container.innerHTML = `
-      <div class="page-head"><h1 class="page-title">Quản lý Tệp</h1></div>
-      <div class="surface"><div class="empty-state">Cần tạo ít nhất 1 website trước khi duyệt tệp trong /www/wwwroot.</div></div>
+      <div class="page-head"><h1 class="page-title">${esc(t('Quản lý Tệp', 'File Manager'))}</h1></div>
+      <div class="surface"><div class="empty-state">${esc(t('Cần tạo ít nhất 1 website trước khi duyệt tệp trong /www/wwwroot.', 'Create at least one website first before browsing files in /www/wwwroot.'))}</div></div>
     `;
     return;
   }
@@ -1511,10 +1511,172 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
   try { sessionStorage.setItem('fp_files_app_id', selectedAppId); } catch (_) {}
 
   let currentDir = '/';
-  let visible = [];
+  let rawNodes = [];
+  let searchQuery = '';
+  let showDotfiles = true;
+  let sortBy = 'name'; // 'name' | 'size' | 'modified' | 'perms'
+  let sortDir = 'asc'; // 'asc' | 'desc'
+  let uploadStatusText = '';
+  let autoExtractUploads = false;
   const selectedIds = new Set();
+  // Clipboard state persisted across folder navigation within this view
+  let clipboard = null; // { appId, fileIds: [], names: [], op: 'copy' | 'move' }
 
-  async function loadAndDraw() {
+  const isArchiveName = (name) => /\.(zip|tar\.gz|tgz|tar\.zst)$/i.test(String(name || ''));
+  const isImageName = (name) => /\.(png|jpe?g|gif|webp|svg|ico|avif|bmp)$/i.test(String(name || ''));
+  const isBinaryUneditable = (name) => /\.(zip|tar|gz|tgz|zst|7z|rar|png|jpe?g|gif|webp|ico|avif|bmp|pdf|woff2?|ttf|otf|eot|mp4|webm|mp3|wasm|so|exe|bin|sqlite3?|db)$/i.test(String(name || ''));
+
+  function fmtShortDate(iso) {
+    if (!iso) return '—';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso).slice(0, 19);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  async function fetchAuthBlob(urlPath) {
+    const headers = { 'X-Requested-With': 'FerrousPanel-UI' };
+    if (state.token) headers['Authorization'] = `Bearer ${state.token}`;
+    const resp = await fetch(urlPath, { method: 'GET', credentials: 'same-origin', headers });
+    if (!resp.ok) {
+      let msg = `HTTP ${resp.status}`;
+      try {
+        const j = await resp.json();
+        if (j?.error) msg = j.error;
+      } catch (_) {}
+      throw new Error(msg);
+    }
+    return resp.blob();
+  }
+
+  async function downloadSingleFile(node) {
+    try {
+      const blob = await fetchAuthBlob(
+        `/api/files/${encodeURIComponent(selectedAppId)}/${encodeURIComponent(node.id)}/download`,
+      );
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = node.name || 'download';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+      toast(t(`Đang tải xuống ${node.name}`, `Downloading ${node.name}`));
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+
+  async function previewImageNode(node) {
+    try {
+      const blob = await fetchAuthBlob(
+        `/api/files/${encodeURIComponent(selectedAppId)}/${encodeURIComponent(node.id)}/download?inline=true`,
+      );
+      const objUrl = URL.createObjectURL(blob);
+      openModal(
+        `${t('Xem trước:', 'Preview:')} ${node.path} (${fmtBytes(node.sizeBytes)})`,
+        `
+          <div style="display:flex;flex-direction:column;align-items:center;gap:14px">
+            <div style="max-width:100%;max-height:62vh;overflow:auto;padding:14px;background:#090d16;border:1px solid var(--border);border-radius:8px;text-align:center">
+              <img src="${esc(objUrl)}" alt="${esc(node.name)}" style="max-width:100%;max-height:56vh;object-fit:contain" />
+            </div>
+            <div class="row" style="justify-content:flex-end;width:100%">
+              <button type="button" class="btn btn-primary" id="fm-prev-dl">${esc(t('Tải tệp xuống', 'Download File'))}</button>
+            </div>
+          </div>
+        `,
+        {
+          large: true,
+          onMount(body) {
+            body.querySelector('#fm-prev-dl')?.addEventListener('click', () => downloadSingleFile(node));
+          },
+        },
+      );
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+
+  async function uploadMultipleFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    let uploadedCount = 0;
+    let extractedCount = 0;
+    try {
+      for (let i = 0; i < files.length; i += 1) {
+        const file = files[i];
+        uploadStatusText = t(
+          `Đang tải lên (${i + 1}/${files.length}): ${file.name} (${fmtBytes(file.size)})…`,
+          `Uploading (${i + 1}/${files.length}): ${file.name} (${fmtBytes(file.size)})…`,
+        );
+        drawView();
+        const buf = await file.arrayBuffer();
+        const url = `/api/files/${encodeURIComponent(selectedAppId)}/upload-raw?parentDir=${encodeURIComponent(currentDir)}&fileName=${encodeURIComponent(file.name)}`;
+        await api('POST', url, buf, { rawBody: true, contentType: 'application/octet-stream', timeoutMs: 180000 });
+        uploadedCount += 1;
+        if (autoExtractUploads && isArchiveName(file.name)) {
+          const fresh = await api(
+            'GET',
+            `/api/files/${encodeURIComponent(selectedAppId)}?dir=${encodeURIComponent(currentDir)}`,
+            undefined,
+            { noCache: true },
+          );
+          const uploadedNode = (Array.isArray(fresh) ? fresh : []).find((n) => n.name === file.name);
+          if (uploadedNode) {
+            await api(
+              'POST',
+              `/api/files/${encodeURIComponent(selectedAppId)}/${encodeURIComponent(uploadedNode.id)}/extract`,
+              { targetDir: currentDir },
+            );
+            extractedCount += 1;
+          }
+        }
+      }
+      uploadStatusText = '';
+      toast(
+        extractedCount > 0
+          ? t(
+              `Đã tải lên ${uploadedCount} tệp & tự động giải nén ${extractedCount} gói lưu trữ.`,
+              `Uploaded ${uploadedCount} file(s) & auto-extracted ${extractedCount} archive(s).`,
+            )
+          : t(`Đã tải lên ${uploadedCount} tệp thành công.`, `Uploaded ${uploadedCount} file(s) successfully.`),
+      );
+      await loadNodes();
+    } catch (err) {
+      uploadStatusText = '';
+      toast(err.message, 'err');
+      await loadNodes();
+    }
+  }
+
+  function computeVisibleNodes() {
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = rawNodes.filter((n) => {
+      if (!showDotfiles && String(n.name || '').startsWith('.')) return false;
+      if (q && !String(n.name || '').toLowerCase().includes(q)) return false;
+      return true;
+    });
+    const mult = sortDir === 'asc' ? 1 : -1;
+    filtered.sort((a, b) => {
+      const aDir = a.type === 'directory' ? 0 : 1;
+      const bDir = b.type === 'directory' ? 0 : 1;
+      if (aDir !== bDir) return aDir - bDir;
+      if (sortBy === 'size') {
+        return ((Number(a.sizeBytes) || 0) - (Number(b.sizeBytes) || 0)) * mult;
+      }
+      if (sortBy === 'modified') {
+        return String(a.modifiedAt || '').localeCompare(String(b.modifiedAt || '')) * mult;
+      }
+      if (sortBy === 'perms') {
+        return String(a.permissions || '').localeCompare(String(b.permissions || '')) * mult;
+      }
+      return String(a.name || '').localeCompare(String(b.name || ''), undefined, { numeric: true, sensitivity: 'base' }) * mult;
+    });
+    return filtered;
+  }
+
+  async function loadNodes() {
     const nodes = await api(
       'GET',
       `/api/files/${encodeURIComponent(selectedAppId)}?dir=${encodeURIComponent(currentDir)}`,
@@ -1522,137 +1684,433 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
       { noCache: true },
     );
     if (!isActiveRender(renderSeq, 'files')) return;
-    visible = Array.isArray(nodes) ? nodes : [];
-    const validIds = new Set(visible.map((n) => n.id));
+    rawNodes = Array.isArray(nodes) ? nodes : [];
+    const validIds = new Set(rawNodes.map((n) => n.id));
     Array.from(selectedIds).forEach((id) => {
       if (!validIds.has(id)) selectedIds.delete(id);
     });
+    drawView();
+  }
 
+  function drawView() {
+    if (!isActiveRender(renderSeq, 'files')) return;
+    const visible = computeVisibleNodes();
     const activeApp = apps.find((a) => a.id === selectedAppId) || apps[0];
     const baseWorkingDir = String(activeApp?.workingDir || `/www/wwwroot/${activeApp?.domain || ''}`).replace(/\/+$/, '');
     const physicalDir = currentDir === '/' ? baseWorkingDir : `${baseWorkingDir}${currentDir}`;
     const allChecked = visible.length > 0 && visible.every((n) => selectedIds.has(n.id));
 
+    const dirSegments = currentDir.split('/').filter(Boolean);
+    let accum = '';
+    const crumbsHtml = [
+      `<button type="button" class="fm-crumb-btn" data-crumb-dir="/">/ (${esc(activeApp?.domain || 'root')})</button>`,
+      ...dirSegments.map((seg) => {
+        accum += `/${seg}`;
+        return `<span class="fm-crumb-sep">/</span><button type="button" class="fm-crumb-btn" data-crumb-dir="${esc(accum)}">${esc(seg)}</button>`;
+      }),
+    ].join('');
+
+    const dirCount = visible.filter((n) => n.type === 'directory').length;
+    const fileCount = visible.length - dirCount;
+    const totalVisibleBytes = visible.reduce((sum, n) => sum + (n.type === 'directory' ? 0 : (Number(n.sizeBytes) || 0)), 0);
+    const sortArrow = (col) => (sortBy === col ? (sortDir === 'asc' ? '▲' : '▼') : '');
+    const hasClip = clipboard && clipboard.appId === selectedAppId && clipboard.fileIds.length > 0;
+
     container.innerHTML = `
       <div class="page-head">
         <div>
-          <h1 class="page-title">Quản lý Tệp (SafePath)</h1>
-          <p class="page-desc">Chỉnh sửa mã nguồn, đổi tên, nén/giải nén an toàn chống symlink escape, tải từ URL chống SSRF và đồng bộ tức thời với Web Server.</p>
+          <h1 class="page-title">${esc(t('Quản lý Tệp (SafePath Pro)', 'File Manager (SafePath Pro)'))}</h1>
+          <p class="page-desc">${esc(t('Kéo-thả đa tệp, trình sửa code có số dòng (Ctrl+S), sao chép/di chuyển, tải xuống, phân quyền trực quan và đồng bộ tức thời với Web Server.', 'Multi-file drag & drop upload, IDE code editor with line numbers (Ctrl+S), copy/move clipboard, direct download, interactive chmod, and live Web Server sync.'))}</p>
         </div>
-        <div class="row" style="flex-wrap:wrap">
-          <select class="select" id="fm-app-select" style="width:auto;min-width:210px">
+        <div class="row" style="flex-wrap:wrap;gap:6px">
+          <select class="select" id="fm-app-select" style="width:auto;min-width:205px">
             ${apps.map((a) => `<option value="${esc(a.id)}" ${a.id === selectedAppId ? 'selected' : ''}>${esc(a.domain)}</option>`).join('')}
           </select>
-          <button type="button" class="btn btn-sm" id="fm-new-file">Tạo tệp</button>
-          <button type="button" class="btn btn-sm" id="fm-new-dir">Tạo thư mục</button>
-          <button type="button" class="btn btn-sm" id="fm-compress-btn">Nén thư mục</button>
-          <button type="button" class="btn btn-sm" id="fm-remote-dl-btn">Tải từ URL</button>
-          <button type="button" class="btn btn-sm" id="fm-chmod-btn">Batch Chmod</button>
-          <button type="button" class="btn btn-sm btn-danger" id="fm-wipe-all-btn">${esc(t('Dọn sạch mã nguồn', 'Wipe All Source'))}</button>
+          <button type="button" class="btn btn-sm" id="fm-new-file">+ ${esc(t('Tạo tệp', 'New File'))}</button>
+          <button type="button" class="btn btn-sm" id="fm-new-dir">+ ${esc(t('Tạo thư mục', 'New Folder'))}</button>
+          <button type="button" class="btn btn-sm" id="fm-compress-btn">${esc(t('Nén .zip', 'Compress .zip'))}</button>
+          <button type="button" class="btn btn-sm" id="fm-remote-dl-btn">${esc(t('Tải từ URL', 'Fetch URL'))}</button>
+          <button type="button" class="btn btn-sm" id="fm-chmod-btn" title="0755 dirs / 0644 files">${esc(t('Chuẩn hóa Quyền', 'Reset Perms'))}</button>
+          <button type="button" class="btn btn-sm btn-danger" id="fm-wipe-all-btn">${esc(t('Dọn sạch mã nguồn', 'Wipe Source'))}</button>
           <label class="btn btn-sm btn-primary" style="cursor:pointer">
-            Tải tệp lên
-            <input type="file" id="fm-upload-input" hidden />
+            ↑ ${esc(t('Tải tệp lên', 'Upload Files'))}
+            <input type="file" id="fm-upload-input" multiple hidden />
           </label>
         </div>
       </div>
 
       ${capBannerHtml(['files'])}
 
-      <section class="surface">
-        <div class="surface-head" style="flex-wrap:wrap;gap:10px">
-          <div class="row" style="flex-wrap:wrap;gap:8px">
-            <span class="mono">${esc(t('Đường dẫn thật:', 'Disk Path:'))} <strong>${esc(physicalDir)}</strong></span>
-            ${currentDir !== '/' ? '<button type="button" class="btn btn-sm" id="fm-up-btn">Lên 1 cấp</button>' : ''}
-            <button type="button" class="btn btn-sm" id="fm-reload-btn">Làm mới</button>
-            ${selectedIds.size > 0 ? `<button type="button" class="btn btn-sm btn-danger" id="fm-del-selected-btn">${esc(t('Xóa mục đã chọn', 'Delete Selected'))} (${selectedIds.size})</button>` : ''}
+      <section class="surface fm-dropzone" id="fm-dropzone" style="padding:0;overflow:hidden">
+        <div class="fm-toolbar">
+          <div class="row" style="flex-wrap:wrap;gap:6px">
+            ${currentDir !== '/' ? `<button type="button" class="btn btn-sm" id="fm-up-btn">↑ ${esc(t('Lên 1 cấp', 'Up'))}</button>` : ''}
+            <div class="fm-crumbs">${crumbsHtml}</div>
+            <button type="button" class="btn btn-sm" id="fm-jump-btn" title="${esc(t('Nhập đường dẫn nhanh', 'Jump to directory'))}">${esc(t('Đi tới…', 'Go to…'))}</button>
+            <button type="button" class="btn btn-sm" id="fm-copy-path-btn" title="${esc(physicalDir)}">${esc(t('Copy Path', 'Copy Path'))}</button>
           </div>
-          <span class="meta-line">
-            <span><a href="${activeApp?.sslEnabled ? 'https' : 'http'}://${esc(activeApp?.domain || '')}" target="_blank" rel="noopener noreferrer" class="mono">${esc(activeApp?.domain || '')} ↗</a></span>
-            <span>·</span>
-            <span>${visible.length} ${esc(t('mục', 'items'))}</span>
-          </span>
+          <div class="row" style="flex-wrap:wrap;gap:8px">
+            <input type="search" class="input" id="fm-search-input" value="${esc(searchQuery)}" placeholder="${esc(t('Lọc tên tệp/thư mục…', 'Filter files/folders…'))}" style="width:190px;min-height:32px;padding:4px 9px" />
+            <label class="row" style="font-size:12px;gap:5px;cursor:pointer" title="${esc(t('Hiển thị các tệp ẩn (.env, .git, .htaccess)', 'Show hidden dotfiles (.env, .git, .htaccess)'))}">
+              <input type="checkbox" id="fm-dotfiles-chk" ${showDotfiles ? 'checked' : ''} />
+              <span>${esc(t('Tệp ẩn', 'Dotfiles'))}</span>
+            </label>
+            <label class="row" style="font-size:12px;gap:5px;cursor:pointer" title="${esc(t('Tự động giải nén gói .zip / .tar.gz ngay sau khi tải lên', 'Automatically extract .zip / .tar.gz archives after uploading'))}">
+              <input type="checkbox" id="fm-auto-extract-chk" ${autoExtractUploads ? 'checked' : ''} />
+              <span>${esc(t('Tự giải nén', 'Auto-Extract'))}</span>
+            </label>
+            <button type="button" class="btn btn-sm" id="fm-reload-btn">↻ ${esc(t('Làm mới', 'Refresh'))}</button>
+          </div>
         </div>
+
+        ${uploadStatusText ? `
+          <div class="fm-clipboard-bar">
+            <strong class="mono">${esc(uploadStatusText)}</strong>
+          </div>
+        ` : ''}
+
+        ${(selectedIds.size > 0 || hasClip) ? `
+          <div class="fm-clipboard-bar">
+            <div class="row" style="flex-wrap:wrap;gap:8px">
+              ${selectedIds.size > 0 ? `
+                <strong>${esc(t(`Đã chọn ${selectedIds.size} mục`, `${selectedIds.size} selected`))}</strong>
+                <button type="button" class="btn btn-sm" id="fm-clip-copy">${esc(t('Sao chép', 'Copy'))}</button>
+                <button type="button" class="btn btn-sm" id="fm-clip-cut">${esc(t('Cắt / Di chuyển', 'Cut / Move'))}</button>
+                <button type="button" class="btn btn-sm" id="fm-move-modal-btn">${esc(t('Chuyển tới…', 'Move to…'))}</button>
+                <button type="button" class="btn btn-sm btn-danger" id="fm-del-selected-btn">${esc(t('Xóa đã chọn', 'Delete Selected'))} (${selectedIds.size})</button>
+              ` : ''}
+              ${hasClip ? `
+                <span class="mono">📋 ${esc(clipboard.op === 'move' ? t('Đang cắt', 'Cut') : t('Đang sao chép', 'Copied'))}: <strong>${clipboard.fileIds.length}</strong> ${esc(t('mục', 'item(s)'))}</span>
+                <button type="button" class="btn btn-sm btn-primary" id="fm-clip-paste">${esc(t(`Dán vào ${currentDir}`, `Paste into ${currentDir}`))}</button>
+                <button type="button" class="btn btn-sm" id="fm-clip-clear">${esc(t('Bỏ nhớ tạm', 'Clear'))}</button>
+              ` : ''}
+            </div>
+            <span class="meta-line mono">${esc(physicalDir)}</span>
+          </div>
+        ` : ''}
+
         <div class="table-wrap">
           <table class="data-table">
             <thead>
               <tr>
                 <th style="width:36px"><input type="checkbox" id="fm-select-all" ${allChecked ? 'checked' : ''} ${visible.length ? '' : 'disabled'} /></th>
-                <th>Tên</th>
-                <th>Loại</th>
-                <th>Quyền</th>
-                <th class="right">Kích thước</th>
-                <th class="right">Thao tác</th>
+                <th><button type="button" class="fm-sort-btn" data-fm-sort="name">${esc(t('Tên', 'Name'))} ${sortArrow('name')}</button></th>
+                <th>${esc(t('Loại', 'Type'))}</th>
+                <th><button type="button" class="fm-sort-btn" data-fm-sort="perms">${esc(t('Quyền / Chủ sở hữu', 'Perms / Owner'))} ${sortArrow('perms')}</button></th>
+                <th><button type="button" class="fm-sort-btn" data-fm-sort="modified">${esc(t('Cập nhật', 'Modified'))} ${sortArrow('modified')}</button></th>
+                <th class="right"><button type="button" class="fm-sort-btn" data-fm-sort="size">${esc(t('Kích thước', 'Size'))} ${sortArrow('size')}</button></th>
+                <th class="right">${esc(t('Thao tác', 'Actions'))}</th>
               </tr>
             </thead>
             <tbody>
               ${
                 visible.length
-                  ? visible.map((n) => `
+                  ? visible.map((n) => {
+                    const isDir = n.type === 'directory';
+                    const isSymlink = String(n.symbolicPerms || '').startsWith('l');
+                    const canEdit = !isDir && !isSymlink && !isBinaryUneditable(n.name);
+                    const canPreview = !isDir && !isSymlink && isImageName(n.name);
+                    const canDownload = !isDir && !isSymlink;
+                    const icon = isDir ? '📁' : (isSymlink ? '🔗' : (isArchiveName(n.name) ? '📦' : (canPreview ? '🖼️' : '📄')));
+                    return `
                     <tr>
                       <td><input type="checkbox" data-sel-file="${esc(n.id)}" ${selectedIds.has(n.id) ? 'checked' : ''} /></td>
                       <td>
-                        ${n.type === 'directory'
-                          ? `<button type="button" class="btn btn-sm" data-open-dir="${esc(n.path)}">${esc(n.name)}/</button>`
-                          : `<span class="mono">${esc(n.name)}</span>`}
-                      </td>
-                      <td>${n.type === 'directory' ? 'Thư mục' : (String(n.symbolicPerms || '').startsWith('l') ? 'Symlink' : 'Tệp')}</td>
-                      <td class="mono">${esc(n.permissions || '0644')}</td>
-                      <td class="right mono">${n.type === 'directory' ? '—' : esc(fmtBytes(n.sizeBytes))}</td>
-                      <td class="right">
-                        <div class="row" style="justify-content:flex-end">
-                          ${n.type !== 'directory' && !String(n.symbolicPerms || '').startsWith('l') ? `<button type="button" class="btn btn-sm" data-edit-file="${esc(n.id)}">Sửa</button>` : ''}
-                          <button type="button" class="btn btn-sm" data-rename-file="${esc(n.id)}" data-name="${esc(n.name)}">Đổi tên</button>
-                          ${/\.(zip|tar\.gz|tgz|tar\.zst)$/i.test(n.name) ? `<button type="button" class="btn btn-sm" data-extract-file="${esc(n.id)}">Giải nén</button>` : ''}
-                          <button type="button" class="btn btn-sm btn-danger" data-del-file="${esc(n.id)}" data-name="${esc(n.name)}">Xóa</button>
+                        <div class="row" style="gap:7px">
+                          <span>${icon}</span>
+                          ${isDir
+                            ? `<button type="button" class="btn btn-sm mono" data-open-dir="${esc(n.path)}" style="font-weight:600">${esc(n.name)}/</button>`
+                            : (canEdit
+                              ? `<button type="button" class="fm-crumb-btn mono" data-edit-file="${esc(n.id)}" style="padding:2px 4px;font-weight:500" title="${esc(t('Nhấn để chỉnh sửa tệp', 'Click to edit file'))}">${esc(n.name)}</button>`
+                              : `<span class="mono">${esc(n.name)}</span>`)}
                         </div>
                       </td>
-                    </tr>`).join('')
-                  : '<tr><td colspan="6" class="empty-state">Thư mục trống.</td></tr>'
+                      <td>${esc(isDir ? t('Thư mục', 'Folder') : (isSymlink ? 'Symlink' : t('Tệp', 'File')))}</td>
+                      <td>
+                        <button type="button" class="fm-perm-btn" data-chmod-file="${esc(n.id)}" data-perms="${esc(n.permissions || (isDir ? '0755' : '0644'))}" data-isdir="${isDir ? '1' : '0'}" data-name="${esc(n.name)}" title="${esc(n.symbolicPerms || '')}">
+                          ${esc(n.permissions || (isDir ? '0755' : '0644'))}
+                        </button>
+                        <span class="meta-line mono" style="margin-left:5px">${esc(n.owner || '')}</span>
+                      </td>
+                      <td class="mono meta-line">${esc(fmtShortDate(n.modifiedAt))}</td>
+                      <td class="right mono">${isDir ? '—' : esc(fmtBytes(n.sizeBytes))}</td>
+                      <td class="right">
+                        <div class="row" style="justify-content:flex-end;gap:4px;flex-wrap:wrap">
+                          ${canPreview ? `<button type="button" class="btn btn-sm" data-preview-file="${esc(n.id)}">${esc(t('Xem', 'Preview'))}</button>` : ''}
+                          ${canEdit ? `<button type="button" class="btn btn-sm" data-edit-file="${esc(n.id)}">${esc(t('Sửa', 'Edit'))}</button>` : ''}
+                          ${canDownload ? `<button type="button" class="btn btn-sm" data-dl-file="${esc(n.id)}">${esc(t('Tải về', 'Download'))}</button>` : ''}
+                          ${!isSymlink ? `<button type="button" class="btn btn-sm" data-dup-file="${esc(n.id)}" title="${esc(t('Nhân bản tại chỗ', 'Duplicate'))}">${esc(t('Nhân bản', 'Duplicate'))}</button>` : ''}
+                          <button type="button" class="btn btn-sm" data-rename-file="${esc(n.id)}" data-name="${esc(n.name)}">${esc(t('Đổi tên', 'Rename'))}</button>
+                          ${isArchiveName(n.name) ? `<button type="button" class="btn btn-sm btn-primary" data-extract-file="${esc(n.id)}">${esc(t('Giải nén', 'Extract'))}</button>` : ''}
+                          <button type="button" class="btn btn-sm btn-danger" data-del-file="${esc(n.id)}" data-name="${esc(n.name)}">${esc(t('Xóa', 'Delete'))}</button>
+                        </div>
+                      </td>
+                    </tr>`;
+                  }).join('')
+                  : `<tr><td colspan="7" class="empty-state">${esc(searchQuery ? t('Không có tệp nào khớp bộ lọc tìm kiếm.', 'No files match the current filter.') : t('Thư mục trống — kéo thả tệp vào đây để tải lên ngay.', 'Directory is empty — drag & drop files anywhere here to upload.'))}</td></tr>`
               }
             </tbody>
           </table>
         </div>
+
+        <div class="fm-toolbar" style="border-top:1px solid var(--border);border-bottom:none;font-size:12px">
+          <div class="meta-line">
+            <span class="mono">${esc(physicalDir)}</span>
+            <span>·</span>
+            <span>${dirCount} ${esc(t('thư mục', 'folders'))}, ${fileCount} ${esc(t('tệp', 'files'))} (${esc(fmtBytes(totalVisibleBytes))})</span>
+          </div>
+          <div class="meta-line">
+            <span>${esc(t('Mẹo: Kéo & thả nhiều tệp trực tiếp vào bảng để tải lên', 'Tip: Drag & drop multiple files onto this table to upload'))}</span>
+            <span>·</span>
+            <a href="${activeApp?.sslEnabled ? 'https' : 'http'}://${esc(activeApp?.domain || '')}" target="_blank" rel="noopener noreferrer" class="mono">${esc(activeApp?.domain || '')} ↗</a>
+          </div>
+        </div>
       </section>
     `;
+
+    const nodeById = new Map(rawNodes.map((n) => [n.id, n]));
+
+    // Drag & Drop multi-file upload onto #fm-dropzone
+    const dropzone = document.getElementById('fm-dropzone');
+    if (dropzone) {
+      let dragDepth = 0;
+      dropzone.addEventListener('dragenter', (ev) => {
+        if (!ev.dataTransfer?.types?.includes('Files')) return;
+        ev.preventDefault();
+        dragDepth += 1;
+        dropzone.classList.add('dragover');
+      });
+      dropzone.addEventListener('dragover', (ev) => {
+        if (!ev.dataTransfer?.types?.includes('Files')) return;
+        ev.preventDefault();
+      });
+      dropzone.addEventListener('dragleave', () => {
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (dragDepth === 0) dropzone.classList.remove('dragover');
+      });
+      dropzone.addEventListener('drop', (ev) => {
+        ev.preventDefault();
+        dragDepth = 0;
+        dropzone.classList.remove('dragover');
+        if (ev.dataTransfer?.files?.length) {
+          uploadMultipleFiles(ev.dataTransfer.files);
+        }
+      });
+    }
 
     document.getElementById('fm-app-select')?.addEventListener('change', (e) => {
       selectedAppId = e.target.value;
       state.selectedFileAppId = selectedAppId;
       try { sessionStorage.setItem('fp_files_app_id', selectedAppId); } catch (_) {}
       currentDir = '/';
+      searchQuery = '';
       selectedIds.clear();
-      loadAndDraw();
+      clipboard = null;
+      loadNodes();
     });
-    document.getElementById('fm-reload-btn')?.addEventListener('click', () => loadAndDraw());
+
+    document.getElementById('fm-reload-btn')?.addEventListener('click', () => loadNodes());
     document.getElementById('fm-up-btn')?.addEventListener('click', () => {
       const parts = currentDir.split('/').filter(Boolean);
       parts.pop();
       currentDir = parts.length ? `/${parts.join('/')}` : '/';
       selectedIds.clear();
-      loadAndDraw();
+      loadNodes();
+    });
+    container.querySelectorAll('[data-crumb-dir]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        currentDir = btn.dataset.crumbDir || '/';
+        selectedIds.clear();
+        loadNodes();
+      });
     });
     container.querySelectorAll('[data-open-dir]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        currentDir = btn.dataset.openDir;
+        currentDir = btn.dataset.openDir || '/';
         selectedIds.clear();
-        loadAndDraw();
+        loadNodes();
+      });
+    });
+
+    document.getElementById('fm-jump-btn')?.addEventListener('click', () => {
+      openModal(t('Đi tới thư mục con', 'Jump to Subdirectory'), `
+        <form id="fm-jump-form">
+          <div class="field">
+            <label>${esc(t('Đường dẫn tương đối trong Website', 'Relative Path inside Website Root'))}</label>
+            <input class="input mono" name="dir" value="${esc(currentDir)}" placeholder="/public/assets" required />
+          </div>
+          <div class="row" style="justify-content:flex-end">
+            <button type="submit" class="btn btn-primary">${esc(t('Mở thư mục', 'Open Directory'))}</button>
+          </div>
+        </form>
+      `, {
+        onMount(body) {
+          const inp = body.querySelector('input[name="dir"]');
+          inp?.focus();
+          inp?.select();
+          body.querySelector('#fm-jump-form')?.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            let nextDir = String(new FormData(e.target).get('dir') || '/').trim();
+            if (!nextDir.startsWith('/')) nextDir = `/${nextDir}`;
+            if (nextDir.length > 1) nextDir = nextDir.replace(/\/+$/, '');
+            const prevDir = currentDir;
+            currentDir = nextDir;
+            try {
+              await loadNodes();
+              closeModal();
+            } catch (err) {
+              currentDir = prevDir;
+              toast(err.message, 'err');
+            }
+          });
+        },
+      });
+    });
+
+    document.getElementById('fm-copy-path-btn')?.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(physicalDir);
+        toast(t(`Đã sao chép đường dẫn: ${physicalDir}`, `Copied path: ${physicalDir}`));
+      } catch (_) {
+        toast(physicalDir);
+      }
+    });
+
+    const searchEl = document.getElementById('fm-search-input');
+    searchEl?.addEventListener('input', (e) => {
+      searchQuery = e.target.value;
+      const pos = e.target.selectionStart ?? searchQuery.length;
+      drawView();
+      const nextSearch = document.getElementById('fm-search-input');
+      if (nextSearch) {
+        nextSearch.focus();
+        try { nextSearch.setSelectionRange(pos, pos); } catch (_) {}
+      }
+    });
+
+    document.getElementById('fm-dotfiles-chk')?.addEventListener('change', (e) => {
+      showDotfiles = e.target.checked;
+      drawView();
+    });
+    document.getElementById('fm-auto-extract-chk')?.addEventListener('change', (e) => {
+      autoExtractUploads = e.target.checked;
+    });
+
+    container.querySelectorAll('[data-fm-sort]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const col = btn.dataset.fmSort;
+        if (sortBy === col) {
+          sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+        } else {
+          sortBy = col;
+          sortDir = 'asc';
+        }
+        drawView();
       });
     });
 
     document.getElementById('fm-select-all')?.addEventListener('change', (e) => {
-      if (e.target.checked) {
-        visible.forEach((n) => selectedIds.add(n.id));
-      } else {
-        selectedIds.clear();
-      }
-      loadAndDraw();
+      if (e.target.checked) visible.forEach((n) => selectedIds.add(n.id));
+      else selectedIds.clear();
+      drawView();
     });
     container.querySelectorAll('[data-sel-file]').forEach((chk) => {
       chk.addEventListener('change', () => {
         const fid = chk.dataset.selFile;
         if (chk.checked) selectedIds.add(fid);
         else selectedIds.delete(fid);
-        loadAndDraw();
+        drawView();
+      });
+    });
+
+    // Clipboard Copy / Cut / Paste / Move Modal
+    document.getElementById('fm-clip-copy')?.addEventListener('click', () => {
+      const ids = Array.from(selectedIds);
+      if (!ids.length) return;
+      clipboard = { appId: selectedAppId, fileIds: ids, op: 'copy' };
+      toast(t(`Đã lưu ${ids.length} mục vào bộ nhớ tạm (Sao chép). Chọn thư mục đích rồi bấm Dán.`, `Copied ${ids.length} item(s) to clipboard. Navigate to destination and click Paste.`));
+      drawView();
+    });
+    document.getElementById('fm-clip-cut')?.addEventListener('click', () => {
+      const ids = Array.from(selectedIds);
+      if (!ids.length) return;
+      clipboard = { appId: selectedAppId, fileIds: ids, op: 'move' };
+      toast(t(`Đã chọn di chuyển ${ids.length} mục. Mở thư mục đích rồi bấm Dán.`, `Marked ${ids.length} item(s) to move. Open destination folder and click Paste.`));
+      drawView();
+    });
+    document.getElementById('fm-clip-clear')?.addEventListener('click', () => {
+      clipboard = null;
+      drawView();
+    });
+    document.getElementById('fm-clip-paste')?.addEventListener('click', (e) => {
+      if (!hasClip) return;
+      withBusy(e.currentTarget, async () => {
+        try {
+          await api('POST', `/api/files/${encodeURIComponent(selectedAppId)}/transfer`, {
+            fileIds: clipboard.fileIds,
+            targetDir: currentDir,
+            operation: clipboard.op,
+            currentDir,
+          });
+          const count = clipboard.fileIds.length;
+          const wasMove = clipboard.op === 'move';
+          if (wasMove) clipboard = null;
+          selectedIds.clear();
+          toast(
+            wasMove
+              ? t(`Đã di chuyển ${count} mục tới ${currentDir}.`, `Moved ${count} item(s) into ${currentDir}.`)
+              : t(`Đã sao chép ${count} mục tới ${currentDir}.`, `Copied ${count} item(s) into ${currentDir}.`),
+          );
+          await loadNodes();
+        } catch (err) {
+          toast(err.message, 'err');
+        }
+      });
+    });
+
+    document.getElementById('fm-move-modal-btn')?.addEventListener('click', () => {
+      const ids = Array.from(selectedIds);
+      if (!ids.length) return;
+      openModal(t(`Sao chép / Di chuyển (${ids.length} mục)`, `Copy / Move (${ids.length} items)`), `
+        <form id="fm-transfer-form">
+          <div class="field">
+            <label>${esc(t('Thao tác', 'Operation'))}</label>
+            <select class="select" name="operation">
+              <option value="move">${esc(t('Di chuyển tới thư mục đích (Move)', 'Move to target folder'))}</option>
+              <option value="copy">${esc(t('Sao chép sang thư mục đích (Copy)', 'Copy to target folder'))}</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>${esc(t('Thư mục đích (tương đối trong Website)', 'Target Directory (inside Website Root)'))}</label>
+            <input class="input mono" name="targetDir" value="${esc(currentDir)}" placeholder="/backup" required />
+          </div>
+          <div class="row" style="justify-content:flex-end">
+            <button type="submit" class="btn btn-primary" id="fm-transfer-sub">${esc(t('Thực hiện', 'Apply'))}</button>
+          </div>
+        </form>
+      `, {
+        onMount(body) {
+          body.querySelector('#fm-transfer-form')?.addEventListener('submit', async (ev) => {
+            ev.preventDefault();
+            await withBusy(body.querySelector('#fm-transfer-sub'), async () => {
+              const fd = new FormData(ev.target);
+              try {
+                await api('POST', `/api/files/${encodeURIComponent(selectedAppId)}/transfer`, {
+                  fileIds: ids,
+                  targetDir: String(fd.get('targetDir') || '/').trim(),
+                  operation: String(fd.get('operation') || 'move'),
+                  currentDir,
+                });
+                selectedIds.clear();
+                closeModal();
+                toast(t('Đã thực hiện sao chép/di chuyển thành công.', 'Completed file transfer successfully.'));
+                await loadNodes();
+              } catch (err) {
+                toast(err.message, 'err');
+              }
+            });
+          });
+        },
       });
     });
 
@@ -1674,7 +2132,7 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
             });
             selectedIds.clear();
             toast(t(`Đã xóa vĩnh viễn ${ids.length} mục và đồng bộ Website.`, `Deleted ${ids.length} items and synced Website.`));
-            await loadAndDraw();
+            await loadNodes();
           } catch (err) {
             toast(err.message, 'err');
           }
@@ -1695,8 +2153,9 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
             await api('DELETE', `/api/files/${encodeURIComponent(selectedAppId)}`);
             currentDir = '/';
             selectedIds.clear();
+            clipboard = null;
             toast(t(`Đã dọn sạch toàn bộ mã nguồn của ${activeApp?.domain || ''}.`, `Wiped all source files for ${activeApp?.domain || ''}.`));
-            await loadAndDraw();
+            await loadNodes();
           } catch (err) {
             toast(err.message, 'err');
           }
@@ -1708,11 +2167,11 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
     document.getElementById('fm-new-dir')?.addEventListener('click', () => openCreateNodeModal('directory'));
 
     document.getElementById('fm-compress-btn')?.addEventListener('click', () => {
-      openModal('Nén thư mục hiện tại (.zip)', `
+      openModal(t('Nén thư mục thành .zip', 'Compress Directory (.zip)'), `
         <form id="fm-comp-form">
-          <div class="field"><label>Thư mục nguồn</label><input class="input mono" name="sourceDir" value="${esc(currentDir)}" required /></div>
-          <div class="field"><label>Tên file nén (.zip)</label><input class="input mono" name="archiveName" value="backup.zip" required /></div>
-          <div class="row" style="justify-content:flex-end"><button type="submit" class="btn btn-primary" id="fm-comp-sub">Nén ngay</button></div>
+          <div class="field"><label>${esc(t('Thư mục nguồn', 'Source Directory'))}</label><input class="input mono" name="sourceDir" value="${esc(currentDir)}" required /></div>
+          <div class="field"><label>${esc(t('Tên file nén (.zip)', 'Archive Filename (.zip)'))}</label><input class="input mono" name="archiveName" value="backup-${new Date().toISOString().slice(0, 10)}.zip" required /></div>
+          <div class="row" style="justify-content:flex-end"><button type="submit" class="btn btn-primary" id="fm-comp-sub">${esc(t('Nén ngay', 'Create .zip'))}</button></div>
         </form>
       `, {
         onMount(body) {
@@ -1726,8 +2185,8 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
                   archiveName: fd.get('archiveName'),
                 });
                 closeModal();
-                toast('Đã tạo lưu trữ .zip thành công.');
-                await loadAndDraw();
+                toast(t('Đã tạo lưu trữ .zip thành công.', 'Created .zip archive successfully.'));
+                await loadNodes();
               } catch (err) { toast(err.message, 'err'); }
             });
           });
@@ -1736,14 +2195,26 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
     });
 
     document.getElementById('fm-remote-dl-btn')?.addEventListener('click', () => {
-      openModal('Tải tệp từ URL công khai (SSRF Guard)', `
+      openModal(t('Tải tệp từ URL công khai (SSRF Guard)', 'Remote URL Download (SSRF Guard)'), `
         <form id="fm-rdl-form">
-          <div class="field"><label>URL (HTTP/HTTPS công khai)</label><input class="input mono" name="url" placeholder="https://example.com/release.tar.gz" required /></div>
-          <div class="field"><label>Tên tệp lưu lại</label><input class="input mono" name="fileName" placeholder="release.tar.gz" required /></div>
-          <div class="row" style="justify-content:flex-end"><button type="submit" class="btn btn-primary" id="fm-rdl-sub">Tải về máy chủ</button></div>
+          <div class="field"><label>${esc(t('URL (HTTP/HTTPS công khai)', 'Public HTTP/HTTPS URL'))}</label><input class="input mono" name="url" id="fm-rdl-url" placeholder="https://example.com/release.tar.gz" required /></div>
+          <div class="field"><label>${esc(t('Tên tệp lưu lại', 'Save As Filename'))}</label><input class="input mono" name="fileName" id="fm-rdl-name" placeholder="release.tar.gz" required /></div>
+          <div class="row" style="justify-content:flex-end"><button type="submit" class="btn btn-primary" id="fm-rdl-sub">${esc(t('Tải về máy chủ', 'Download to Server'))}</button></div>
         </form>
       `, {
         onMount(body) {
+          const urlInp = body.querySelector('#fm-rdl-url');
+          const nameInp = body.querySelector('#fm-rdl-name');
+          urlInp?.addEventListener('input', () => {
+            if (nameInp && !nameInp.dataset.touched) {
+              try {
+                const u = new URL(urlInp.value.trim());
+                const last = u.pathname.split('/').filter(Boolean).pop();
+                if (last) nameInp.value = last;
+              } catch (_) {}
+            }
+          });
+          nameInp?.addEventListener('input', () => { nameInp.dataset.touched = '1'; });
           body.querySelector('#fm-rdl-form')?.addEventListener('submit', async (e) => {
             e.preventDefault();
             await withBusy(body.querySelector('#fm-rdl-sub'), async () => {
@@ -1755,8 +2226,8 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
                   fileName: fd.get('fileName'),
                 });
                 closeModal();
-                toast('Đã tải tệp về thư mục an toàn.');
-                await loadAndDraw();
+                toast(t('Đã tải tệp về thư mục an toàn.', 'Downloaded remote file safely.'));
+                await loadNodes();
               } catch (err) { toast(err.message, 'err'); }
             });
           });
@@ -1766,27 +2237,66 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
 
     document.getElementById('fm-chmod-btn')?.addEventListener('click', () => {
       const btn = document.getElementById('fm-chmod-btn');
-      confirmAction('Chuẩn hóa quyền thư mục', 'Áp dụng quyền tiêu chuẩn (0755 cho thư mục, 0644 cho tệp) cho toàn bộ website này?', () => withBusy(btn, async () => {
-        try {
-          await api('POST', `/api/files/${encodeURIComponent(selectedAppId)}/batch-chmod`, {});
-          toast('Đã chuẩn hóa quyền tệp/thư mục.');
-          await loadAndDraw();
-        } catch (err) { toast(err.message, 'err'); }
-      }), false);
+      confirmAction(
+        t('Chuẩn hóa quyền thư mục', 'Normalize Directory & File Permissions'),
+        t('Áp dụng quyền tiêu chuẩn (0755 cho thư mục, 0644 cho tệp) cho toàn bộ website này?', 'Apply standard permissions (0755 for directories, 0644 for files) across this website?'),
+        () => withBusy(btn, async () => {
+          try {
+            await api('POST', `/api/files/${encodeURIComponent(selectedAppId)}/batch-chmod`, {});
+            toast(t('Đã chuẩn hóa quyền tệp/thư mục.', 'Normalized file & directory permissions.'));
+            await loadNodes();
+          } catch (err) { toast(err.message, 'err'); }
+        }),
+        false,
+      );
     });
 
     document.getElementById('fm-upload-input')?.addEventListener('change', async (e) => {
-      const file = e.target.files?.[0];
-      if (!file) return;
-      try {
-        const buf = await file.arrayBuffer();
-        const url = `/api/files/${encodeURIComponent(selectedAppId)}/upload-raw?parentDir=${encodeURIComponent(currentDir)}&fileName=${encodeURIComponent(file.name)}`;
-        await api('POST', url, buf, { rawBody: true, contentType: 'application/octet-stream' });
-        toast(`Đã tải lên ${file.name} (${fmtBytes(file.size)})`);
-        await loadAndDraw();
-      } catch (err) {
-        toast(err.message, 'err');
+      if (e.target.files?.length) {
+        await uploadMultipleFiles(e.target.files);
       }
+    });
+
+    // Per-row Download, Preview, Duplicate, Chmod, Edit, Rename, Extract, Delete
+    container.querySelectorAll('[data-dl-file]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const node = nodeById.get(btn.dataset.dlFile);
+        if (node) downloadSingleFile(node);
+      });
+    });
+
+    container.querySelectorAll('[data-preview-file]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const node = nodeById.get(btn.dataset.previewFile);
+        if (node) previewImageNode(node);
+      });
+    });
+
+    container.querySelectorAll('[data-dup-file]').forEach((btn) => {
+      btn.addEventListener('click', () => withBusy(btn, async () => {
+        try {
+          await api('POST', `/api/files/${encodeURIComponent(selectedAppId)}/transfer`, {
+            fileIds: [btn.dataset.dupFile],
+            targetDir: currentDir,
+            operation: 'copy',
+            currentDir,
+          });
+          toast(t('Đã tạo bản sao thành công.', 'Duplicated item successfully.'));
+          await loadNodes();
+        } catch (err) {
+          toast(err.message, 'err');
+        }
+      }));
+    });
+
+    container.querySelectorAll('[data-chmod-file]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const fid = btn.dataset.chmodFile;
+        const isDir = btn.dataset.isdir === '1';
+        const fname = btn.dataset.name || '';
+        const initOctal = String(btn.dataset.perms || (isDir ? '0755' : '0644')).padStart(4, '0').slice(-4);
+        openChmodModal(fid, fname, initOctal, isDir);
+      });
     });
 
     container.querySelectorAll('[data-edit-file]').forEach((btn) => {
@@ -1799,35 +2309,7 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
             { noCache: true },
           );
           if (!node) return;
-          openModal(`Chỉnh sửa: ${node.path}`, `
-            <form id="fm-edit-form">
-              <div class="field">
-                <label>Nội dung tệp</label>
-                <textarea class="textarea" name="content" style="min-height:320px">${esc(node.content || '')}</textarea>
-              </div>
-              <div class="row" style="justify-content:flex-end">
-                <button type="submit" class="btn btn-primary" id="fm-edit-sub">Lưu thay đổi</button>
-              </div>
-            </form>
-          `, {
-            large: true,
-            onMount(body) {
-              body.querySelector('#fm-edit-form')?.addEventListener('submit', async (e) => {
-                e.preventDefault();
-                await withBusy(body.querySelector('#fm-edit-sub'), async () => {
-                  const content = body.querySelector('textarea[name="content"]').value;
-                  try {
-                    await api('PUT', `/api/files/${encodeURIComponent(selectedAppId)}/${encodeURIComponent(node.id)}`, { content });
-                    closeModal();
-                    toast(`Đã lưu ${node.name}`);
-                    await loadAndDraw();
-                  } catch (err) {
-                    toast(err.message, 'err');
-                  }
-                });
-              });
-            },
-          });
+          openCodeEditorModal(node);
         } catch (err) {
           toast(err.message, 'err');
         }
@@ -1836,13 +2318,16 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
 
     container.querySelectorAll('[data-rename-file]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        openModal(`Đổi tên: ${btn.dataset.name}`, `
+        openModal(`${t('Đổi tên:', 'Rename:')} ${btn.dataset.name}`, `
           <form id="fm-ren-form">
-            <div class="field"><label>Tên mới</label><input class="input mono" name="newName" value="${esc(btn.dataset.name)}" required /></div>
-            <div class="row" style="justify-content:flex-end"><button type="submit" class="btn btn-primary" id="fm-ren-sub">Đổi tên</button></div>
+            <div class="field"><label>${esc(t('Tên mới', 'New Name'))}</label><input class="input mono" name="newName" value="${esc(btn.dataset.name)}" required /></div>
+            <div class="row" style="justify-content:flex-end"><button type="submit" class="btn btn-primary" id="fm-ren-sub">${esc(t('Đổi tên', 'Rename'))}</button></div>
           </form>
         `, {
           onMount(body) {
+            const inp = body.querySelector('input[name="newName"]');
+            inp?.focus();
+            inp?.select();
             body.querySelector('#fm-ren-form')?.addEventListener('submit', async (e) => {
               e.preventDefault();
               await withBusy(body.querySelector('#fm-ren-sub'), async () => {
@@ -1850,8 +2335,8 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
                 try {
                   await api('POST', `/api/files/${encodeURIComponent(selectedAppId)}/${encodeURIComponent(btn.dataset.renameFile)}/rename`, { newName });
                   closeModal();
-                  toast('Đã đổi tên thành công.');
-                  await loadAndDraw();
+                  toast(t('Đã đổi tên thành công.', 'Renamed successfully.'));
+                  await loadNodes();
                 } catch (err) { toast(err.message, 'err'); }
               });
             });
@@ -1864,8 +2349,8 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
       btn.addEventListener('click', () => withBusy(btn, async () => {
         try {
           await api('POST', `/api/files/${encodeURIComponent(selectedAppId)}/${encodeURIComponent(btn.dataset.extractFile)}/extract`, { targetDir: currentDir });
-          toast('Đã giải nén lưu trữ an toàn.');
-          await loadAndDraw();
+          toast(t('Đã giải nén lưu trữ an toàn.', 'Extracted archive safely.'));
+          await loadNodes();
         } catch (err) {
           toast(err.message, 'err');
         }
@@ -1876,34 +2361,248 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
       btn.addEventListener('click', () => {
         const fileId = btn.dataset.delFile;
         const fileName = btn.dataset.name;
-        confirmAction('Xóa tệp / thư mục', `Xác nhận xóa vĩnh viễn ${fileName} trên máy chủ và đồng bộ ngay với Website?`, () => withBusy(btn, async () => {
-          try {
-            await api('DELETE', `/api/files/${encodeURIComponent(selectedAppId)}/${encodeURIComponent(fileId)}`);
-            selectedIds.delete(fileId);
-            toast(`Đã xóa vĩnh viễn ${fileName}`);
-            await loadAndDraw();
-          } catch (err) {
-            toast(err.message, 'err');
-          }
-        }));
+        confirmAction(
+          t('Xóa tệp / thư mục', 'Delete File / Folder'),
+          t(`Xác nhận xóa vĩnh viễn ${fileName} trên máy chủ và đồng bộ ngay với Website?`, `Permanently delete ${fileName} on disk and sync the Website immediately?`),
+          () => withBusy(btn, async () => {
+            try {
+              await api('DELETE', `/api/files/${encodeURIComponent(selectedAppId)}/${encodeURIComponent(fileId)}`);
+              selectedIds.delete(fileId);
+              toast(t(`Đã xóa vĩnh viễn ${fileName}`, `Permanently deleted ${fileName}`));
+              await loadNodes();
+            } catch (err) {
+              toast(err.message, 'err');
+            }
+          }),
+        );
       });
     });
   }
 
-  function openCreateNodeModal(nodeType) {
-    openModal(nodeType === 'directory' ? 'Tạo thư mục mới' : 'Tạo tệp mới', `
-      <form id="fm-create-form">
-        <div class="field">
-          <label>Tên ${nodeType === 'directory' ? 'thư mục' : 'tệp'}</label>
-          <input class="input mono" name="name" placeholder="${nodeType === 'directory' ? 'assets' : 'index.html'}" required />
+  function openChmodModal(fileId, fileName, initOctal, isDir) {
+    openModal(`${t('Phân quyền (Chmod):', 'Permissions (Chmod):')} ${fileName}`, `
+      <form id="fm-chmod-single-form">
+        <div class="fm-chmod-grid" style="margin-bottom:12px">
+          <strong>${esc(t('Nhóm quyền', 'Scope'))}</strong>
+          <strong>${esc(t('Đọc (4)', 'Read (4)'))}</strong>
+          <strong>${esc(t('Ghi (2)', 'Write (2)'))}</strong>
+          <strong>${esc(t('Thực thi (1)', 'Exec (1)'))}</strong>
+
+          <span>${esc(t('Chủ sở hữu (Owner)', 'Owner'))}</span>
+          <label><input type="checkbox" data-pbit="u4" /></label>
+          <label><input type="checkbox" data-pbit="u2" /></label>
+          <label><input type="checkbox" data-pbit="u1" /></label>
+
+          <span>${esc(t('Nhóm (Group)', 'Group'))}</span>
+          <label><input type="checkbox" data-pbit="g4" /></label>
+          <label><input type="checkbox" data-pbit="g2" /></label>
+          <label><input type="checkbox" data-pbit="g1" /></label>
+
+          <span>${esc(t('Công khai (Public)', 'Public'))}</span>
+          <label><input type="checkbox" data-pbit="o4" /></label>
+          <label><input type="checkbox" data-pbit="o2" /></label>
+          <label><input type="checkbox" data-pbit="o1" /></label>
         </div>
-        ${nodeType === 'file' ? '<div class="field"><label>Nội dung ban đầu</label><textarea class="textarea" name="content"></textarea></div>' : ''}
+        <div class="field">
+          <label>${esc(t('Mã Octal (ví dụ 0644, 0755, 0600)', 'Octal Mode (e.g. 0644, 0755, 0600)'))}</label>
+          <input class="input mono" id="fm-chmod-octal" name="permissions" value="${esc(initOctal)}" pattern="^0?[0-7]{3}$" required />
+        </div>
+        ${isDir ? `
+          <label class="row" style="margin:8px 0 12px;font-size:13px;cursor:pointer">
+            <input type="checkbox" name="recursive" id="fm-chmod-rec" />
+            <span>${esc(t('Áp dụng đệ quy cho toàn bộ tệp & thư mục bên trong', 'Apply recursively to all nested files and folders'))}</span>
+          </label>
+        ` : ''}
         <div class="row" style="justify-content:flex-end">
-          <button type="submit" class="btn btn-primary" id="fm-create-sub">Tạo mới</button>
+          <button type="submit" class="btn btn-primary" id="fm-chmod-single-sub">${esc(t('Lưu phân quyền', 'Save Permissions'))}</button>
         </div>
       </form>
     `, {
       onMount(body) {
+        const octInp = body.querySelector('#fm-chmod-octal');
+        const syncBoxesFromOctal = (octStr) => {
+          const clean = String(octStr || '').replace(/^0/, '').padStart(3, '0').slice(-3);
+          const [u, g, o] = clean.split('').map((d) => parseInt(d, 8) || 0);
+          const map = { u, g, o };
+          ['u', 'g', 'o'].forEach((role) => {
+            [4, 2, 1].forEach((bit) => {
+              const cb = body.querySelector(`[data-pbit="${role}${bit}"]`);
+              if (cb) cb.checked = Boolean(map[role] & bit);
+            });
+          });
+        };
+        const syncOctalFromBoxes = () => {
+          const calc = (role) => [4, 2, 1].reduce((acc, bit) => (
+            acc + (body.querySelector(`[data-pbit="${role}${bit}"]`)?.checked ? bit : 0)
+          ), 0);
+          octInp.value = `0${calc('u')}${calc('g')}${calc('o')}`;
+        };
+        syncBoxesFromOctal(initOctal);
+        body.querySelectorAll('[data-pbit]').forEach((cb) => cb.addEventListener('change', syncOctalFromBoxes));
+        octInp?.addEventListener('input', () => syncBoxesFromOctal(octInp.value));
+
+        body.querySelector('#fm-chmod-single-form')?.addEventListener('submit', async (ev) => {
+          ev.preventDefault();
+          await withBusy(body.querySelector('#fm-chmod-single-sub'), async () => {
+            try {
+              await api('POST', `/api/files/${encodeURIComponent(selectedAppId)}/${encodeURIComponent(fileId)}/chmod`, {
+                permissions: octInp.value.trim(),
+                recursive: Boolean(body.querySelector('#fm-chmod-rec')?.checked),
+                dir: currentDir,
+              });
+              closeModal();
+              toast(t(`Đã cập nhật quyền ${octInp.value.trim()} cho ${fileName}.`, `Updated permissions ${octInp.value.trim()} on ${fileName}.`));
+              await loadNodes();
+            } catch (err) {
+              toast(err.message, 'err');
+            }
+          });
+        });
+      },
+    });
+  }
+
+  function openCodeEditorModal(node) {
+    let fontSize = 12.5;
+    let wrapLines = false;
+    let isDirty = false;
+    openModal(`${t('Trình sửa mã nguồn:', 'Code Editor:')} ${node.path}`, `
+      <form id="fm-edit-form">
+        <div class="row" style="justify-content:space-between;margin-bottom:8px;flex-wrap:wrap;gap:8px">
+          <div class="row" style="gap:6px">
+            <span class="meta-line mono" id="fm-edit-dirty">${esc(t('Đã đồng bộ', 'Saved'))}</span>
+            <span>·</span>
+            <span class="meta-line mono" id="fm-edit-stats"></span>
+          </div>
+          <div class="row" style="gap:6px">
+            <label class="row" style="font-size:12px;gap:4px;cursor:pointer">
+              <input type="checkbox" id="fm-edit-wrap" />
+              <span>${esc(t('Xuống dòng tự động', 'Word Wrap'))}</span>
+            </label>
+            <button type="button" class="btn btn-sm mono" id="fm-font-dec">A-</button>
+            <button type="button" class="btn btn-sm mono" id="fm-font-inc">A+</button>
+            <input class="input mono" id="fm-edit-perms" value="${esc(node.permissions || '0644')}" title="Octal chmod" style="width:70px;min-height:30px;padding:3px 7px" />
+          </div>
+        </div>
+        <div class="fm-code-wrap">
+          <div class="fm-code-gutter" id="fm-code-gutter">1</div>
+          <textarea class="fm-code-area" id="fm-code-area" name="content" spellcheck="false">${esc(node.content || '')}</textarea>
+        </div>
+        <div class="row" style="justify-content:space-between;margin-top:10px;flex-wrap:wrap">
+          <span class="meta-line">${esc(t('Phím tắt: Ctrl+S / Cmd+S để lưu nhanh tại chỗ · Tab để thụt lề 2 dấu cách', 'Shortcuts: Ctrl+S / Cmd+S to quick-save in place · Tab inserts 2 spaces'))}</span>
+          <div class="row" style="gap:8px">
+            <button type="button" class="btn" id="fm-edit-save-stay">${esc(t('Lưu (Ctrl+S)', 'Save (Ctrl+S)'))}</button>
+            <button type="submit" class="btn btn-primary" id="fm-edit-sub">${esc(t('Lưu & Đóng', 'Save & Close'))}</button>
+          </div>
+        </div>
+      </form>
+    `, {
+      large: true,
+      onMount(body) {
+        const area = body.querySelector('#fm-code-area');
+        const gutter = body.querySelector('#fm-code-gutter');
+        const stats = body.querySelector('#fm-edit-stats');
+        const dirtyEl = body.querySelector('#fm-edit-dirty');
+        const permsInp = body.querySelector('#fm-edit-perms');
+
+        const updateEditorMeta = () => {
+          const val = area.value || '';
+          const lines = val.split('\n').length;
+          let nums = '';
+          for (let i = 1; i <= lines; i += 1) nums += (i === lines ? `${i}` : `${i}\n`);
+          gutter.textContent = nums;
+          const byteLen = new TextEncoder().encode(val).length;
+          stats.textContent = `${lines} lines · ${fmtBytes(byteLen)}`;
+          dirtyEl.textContent = isDirty ? t('● Chưa lưu', '● Unsaved') : t('✓ Đã lưu', '✓ Saved');
+          dirtyEl.className = isDirty ? 'st-warn mono' : 'st-ok mono';
+        };
+        updateEditorMeta();
+
+        area.addEventListener('scroll', () => {
+          gutter.scrollTop = area.scrollTop;
+        });
+        area.addEventListener('input', () => {
+          isDirty = true;
+          updateEditorMeta();
+        });
+        area.addEventListener('keydown', (ev) => {
+          if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
+            ev.preventDefault();
+            body.querySelector('#fm-edit-save-stay')?.click();
+            return;
+          }
+          if (ev.key === 'Tab') {
+            ev.preventDefault();
+            const start = area.selectionStart;
+            const end = area.selectionEnd;
+            area.value = `${area.value.slice(0, start)}  ${area.value.slice(end)}`;
+            area.selectionStart = start + 2;
+            area.selectionEnd = start + 2;
+            isDirty = true;
+            updateEditorMeta();
+          }
+        });
+
+        body.querySelector('#fm-edit-wrap')?.addEventListener('change', (ev) => {
+          wrapLines = ev.target.checked;
+          area.classList.toggle('wrap-lines', wrapLines);
+        });
+        body.querySelector('#fm-font-dec')?.addEventListener('click', () => {
+          fontSize = Math.max(10.5, fontSize - 1);
+          area.style.fontSize = `${fontSize}px`;
+          gutter.style.fontSize = `${fontSize}px`;
+        });
+        body.querySelector('#fm-font-inc')?.addEventListener('click', () => {
+          fontSize = Math.min(18, fontSize + 1);
+          area.style.fontSize = `${fontSize}px`;
+          gutter.style.fontSize = `${fontSize}px`;
+        });
+
+        const performSave = async (closeAfter) => {
+          await api('PUT', `/api/files/${encodeURIComponent(selectedAppId)}/${encodeURIComponent(node.id)}`, {
+            content: area.value,
+            permissions: permsInp?.value?.trim() || undefined,
+          });
+          isDirty = false;
+          updateEditorMeta();
+          toast(t(`Đã lưu ${node.name}`, `Saved ${node.name}`));
+          if (closeAfter) {
+            closeModal();
+            await loadNodes();
+          }
+        };
+
+        body.querySelector('#fm-edit-save-stay')?.addEventListener('click', (ev) => {
+          withBusy(ev.currentTarget, async () => {
+            try { await performSave(false); } catch (err) { toast(err.message, 'err'); }
+          });
+        });
+
+        body.querySelector('#fm-edit-form')?.addEventListener('submit', async (ev) => {
+          ev.preventDefault();
+          await withBusy(body.querySelector('#fm-edit-sub'), async () => {
+            try { await performSave(true); } catch (err) { toast(err.message, 'err'); }
+          });
+        });
+      },
+    });
+  }
+
+  function openCreateNodeModal(nodeType) {
+    openModal(nodeType === 'directory' ? t('Tạo thư mục mới', 'Create New Folder') : t('Tạo tệp mới', 'Create New File'), `
+      <form id="fm-create-form">
+        <div class="field">
+          <label>${esc(nodeType === 'directory' ? t('Tên thư mục', 'Folder Name') : t('Tên tệp', 'File Name'))}</label>
+          <input class="input mono" name="name" placeholder="${nodeType === 'directory' ? 'assets' : 'index.html'}" required />
+        </div>
+        ${nodeType === 'file' ? `<div class="field"><label>${esc(t('Nội dung ban đầu', 'Initial Content'))}</label><textarea class="textarea mono" name="content" style="min-height:180px"></textarea></div>` : ''}
+        <div class="row" style="justify-content:flex-end">
+          <button type="submit" class="btn btn-primary" id="fm-create-sub">${esc(t('Tạo mới', 'Create'))}</button>
+        </div>
+      </form>
+    `, {
+      onMount(body) {
+        body.querySelector('input[name="name"]')?.focus();
         body.querySelector('#fm-create-form')?.addEventListener('submit', async (e) => {
           e.preventDefault();
           await withBusy(body.querySelector('#fm-create-sub'), async () => {
@@ -1916,8 +2615,8 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
                 content: nodeType === 'file' ? String(fd.get('content') || '') : null,
               });
               closeModal();
-              toast('Đã tạo thành công.');
-              await loadAndDraw();
+              toast(t('Đã tạo thành công.', 'Created successfully.'));
+              await loadNodes();
             } catch (err) {
               toast(err.message, 'err');
             }
@@ -1927,11 +2626,11 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
     });
   }
 
-  await loadAndDraw();
+  await loadNodes();
 }
 
 // ============================================================================
-// 4. FPSQL & DATABASE (PURE-RUST STUDIO + MYPHPADMIN + PGADMIN 4)
+// 4. FPSQL & DATABASE (PURE-RUST STUDIO /FPDatabase/ + MYPHPADMIN + PGADMIN 4)
 // ============================================================================
 export async function renderDatabases(container, renderSeq = state.renderSeq) {
   let [dbs, mysqlCfg, officialPma, officialPga] = await Promise.all([
@@ -1949,8 +2648,8 @@ export async function renderDatabases(container, renderSeq = state.renderSeq) {
     const selectedDbObj = (Array.isArray(dbs) ? dbs : []).find((d) => d.id === studioDbId) || null;
     const ssoQuery = state.token ? `fp_sso=${encodeURIComponent(state.token)}` : '';
     const panelDbBase = studioDbId
-      ? `/phpadmin/?db=${encodeURIComponent(studioDbId)}`
-      : '/phpadmin/';
+      ? `/FPDatabase/?db=${encodeURIComponent(studioDbId)}`
+      : '/FPDatabase/';
     const panelDbUrl = ssoQuery
       ? `${panelDbBase}${panelDbBase.includes('?') ? '&' : '?'}${ssoQuery}`
       : panelDbBase;
@@ -1978,20 +2677,20 @@ export async function renderDatabases(container, renderSeq = state.renderSeq) {
         <div>
           <h1 class="page-title">FPSql &amp; Database</h1>
           <p class="page-desc">${t(
-            `Tự động đồng bộ 2 chiều giữa <strong>FPSql &amp; Database</strong> (<code>/phpadmin/</code>), <strong>${esc(pmaLabel)}</strong> (<code>/phpmyadmin/</code> · MariaDB/MySQL) và <strong>${esc(pgaLabel)}</strong> (<code>/pgadmin/</code> · PostgreSQL).`,
-            `Two-way live synchronization across <strong>FPSql &amp; Database</strong> (<code>/phpadmin/</code>), <strong>${esc(pmaLabel)}</strong> (<code>/phpmyadmin/</code> · MariaDB/MySQL), and <strong>${esc(pgaLabel)}</strong> (<code>/pgadmin/</code> · PostgreSQL).`,
+            `Tự động đồng bộ 2 chiều giữa <strong>FPSql &amp; Database</strong> (<code>/FPDatabase/</code>), <strong>${esc(pmaLabel)}</strong> (<code>/phpmyadmin/</code> · MariaDB/MySQL) và <strong>${esc(pgaLabel)}</strong> (<code>/pgadmin/</code> · PostgreSQL).`,
+            `Two-way live synchronization across <strong>FPSql &amp; Database</strong> (<code>/FPDatabase/</code>), <strong>${esc(pmaLabel)}</strong> (<code>/phpmyadmin/</code> · MariaDB/MySQL), and <strong>${esc(pgaLabel)}</strong> (<code>/pgadmin/</code> · PostgreSQL).`,
           )}</p>
         </div>
         <div class="row">
           <div class="tabs">
             <button type="button" class="tab-btn ${activeDbTab === 'list' ? 'active' : ''}" id="db-tab-list">${esc(t('Danh sách DB', 'Databases'))} (${Array.isArray(dbs) ? dbs.length : 0})</button>
-            <button type="button" class="tab-btn ${activeDbTab === 'studio' ? 'active' : ''}" id="db-tab-studio">FPSql &amp; Database (/phpadmin/)</button>
+            <button type="button" class="tab-btn ${activeDbTab === 'studio' ? 'active' : ''}" id="db-tab-studio">FPSql &amp; Database (/FPDatabase/)</button>
             <button type="button" class="tab-btn ${activeDbTab === 'official' ? 'active' : ''}" id="db-tab-official">${esc(pmaLabel)} (/phpmyadmin/)</button>
             <button type="button" class="tab-btn ${activeDbTab === 'pgadmin' ? 'active' : ''}" id="db-tab-pgadmin">pgAdmin 4 (/pgadmin/)</button>
             <button type="button" class="tab-btn ${activeDbTab === 'config' ? 'active' : ''}" id="db-tab-config">${esc(t('Cấu hình SQL', 'SQL Config'))}</button>
           </div>
           <button type="button" class="btn btn-sm" id="db-sync-btn" title="${esc(t('Đồng bộ danh sách database giữa MariaDB, PostgreSQL, Myphpadmin, pgAdmin và FPSql', 'Sync live databases across MariaDB, PostgreSQL, Myphpadmin, pgAdmin, and FPSql'))}">${esc(t('Đồng bộ SQL', 'Sync SQL'))}</button>
-          <a class="btn btn-sm" href="${esc(panelDbUrl)}" target="_blank" rel="noopener">FPSql ↗</a>
+          <a class="btn btn-sm" href="${esc(panelDbUrl)}" target="_blank" rel="noopener">/FPDatabase/ ↗</a>
           <a class="btn btn-sm" href="${esc(officialPmaUrl)}" target="_blank" rel="noopener">/phpmyadmin/ ↗</a>
           <a class="btn btn-sm" href="${esc(officialPgaUrl)}" target="_blank" rel="noopener">/pgadmin/ ↗</a>
           ${!officialRunning ? `<button type="button" class="btn btn-sm" id="db-install-official-pma">${esc(officialInstalled ? t(`Khởi động ${pmaLabel}`, `Start ${pmaLabel}`) : t(`Cài ${pmaLabel}`, `Install ${pmaLabel}`))}</button>` : ''}
@@ -2032,7 +2731,7 @@ export async function renderDatabases(container, renderSeq = state.renderSeq) {
                         <td class="right mono">${esc(connStr)} conn · ${esc(tblCount)} ${esc(t('bảng', 'tables'))} · ${Number(d.sizeMb || 0).toFixed(2)} MB</td>
                         <td class="right">
                           <div class="row" style="justify-content:flex-end">
-                            <button type="button" class="btn btn-sm ${isSqlite ? 'btn-primary' : ''}" data-db-panel-studio="${esc(d.id)}" title="FPSql &amp; Database (/phpadmin/)">FPSql</button>
+                            <button type="button" class="btn btn-sm ${isSqlite ? 'btn-primary' : ''}" data-db-panel-studio="${esc(d.id)}" title="FPSql &amp; Database (/FPDatabase/)">FPSql</button>
                             ${isPg
                               ? `<button type="button" class="btn btn-sm btn-primary" data-db-pga="${esc(d.id)}" title="pgAdmin 4 (/pgadmin/)">pgAdmin 4</button>`
                               : (!isSqlite ? `<button type="button" class="btn btn-sm btn-primary" data-db-pma="${esc(d.id)}" title="${esc(pmaLabel)} (/phpmyadmin/)">${esc(pmaLabel)}</button>` : '')
@@ -2060,7 +2759,7 @@ export async function renderDatabases(container, renderSeq = state.renderSeq) {
           <div class="surface-head" style="margin-bottom:10px">
             <div class="row">
               <strong>FPSql &amp; Database — Pure-Rust SQL Studio</strong>
-              <span class="meta-line mono">(/phpadmin/)</span>
+              <span class="meta-line mono">(/FPDatabase/)</span>
             </div>
             <div class="row">
               <select class="select" id="pma-db-picker" style="width:auto">

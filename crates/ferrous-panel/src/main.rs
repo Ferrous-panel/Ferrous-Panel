@@ -94,7 +94,7 @@ async fn run_server(mut config: Config) -> anyhow::Result<()> {
         bind = %bind_addr,
         port = bind_port,
         pma_port = pma_port,
-        "starting ferrous-panel control plane + built-in Pure-Rust FerrousAdmin (/phpadmin/)"
+        "starting ferrous-panel control plane + built-in Pure-Rust FPSql & Database (/FPDatabase/)"
     );
 
     // Record initial real telemetry point and sample every 60s for real historical chart data.
@@ -151,7 +151,7 @@ async fn run_server(mut config: Config) -> anyhow::Result<()> {
                 tracing::info!(
                     pma_bind = "127.0.0.1",
                     pma_port = pma_port,
-                    "Pure-Rust FerrousAdmin (/phpadmin/) loopback listener active (Zero PHP)"
+                    "Pure-Rust FPSql & Database (/FPDatabase/) loopback listener active (Zero PHP)"
                 );
                 Some(listener)
             }
@@ -159,7 +159,7 @@ async fn run_server(mut config: Config) -> anyhow::Result<()> {
                 tracing::warn!(
                     pma_port = pma_port,
                     error = %err,
-                    "could not bind Pure-Rust FerrousAdmin loopback port 127.0.0.1:{pma_port}; /phpadmin/ remains available on main panel port {bind_port}"
+                    "could not bind Pure-Rust FPSql & Database loopback port 127.0.0.1:{pma_port}; /FPDatabase/ remains available on main panel port {bind_port}"
                 );
                 None
             }

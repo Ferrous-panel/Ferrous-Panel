@@ -43,7 +43,7 @@ struct PersistedPmaSettings {
 impl Default for PersistedPmaSettings {
     fn default() -> Self {
         Self {
-            pma_path: "/phpadmin".to_string(),
+            pma_path: "/FPDatabase".to_string(),
             pma_port: 888,
             pma_ssl_only: false,
             pma_basic_auth: true,

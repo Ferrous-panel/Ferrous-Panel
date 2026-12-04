@@ -15,7 +15,8 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 const MAX_LIST_NODES: usize = 5000;
-const MAX_READ_CONTENT_BYTES: u64 = 256 * 1024;
+const MAX_READ_CONTENT_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_DOWNLOAD_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_UPLOAD_ENTRIES: usize = 512;
 const MAX_RAW_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 const FILE_CMD_TIMEOUT: Duration = Duration::from_secs(45);
@@ -719,6 +720,269 @@ pub fn batch_chmod(
     }
 
     list_files(app_id, store, config)
+}
+
+/// Reads raw bytes of a single regular file inside `app_root` (`SafePath`) for direct download or inline preview.
+pub fn download_file_bytes(
+    app_id: &str,
+    file_id: &str,
+    store: &ModuleStore,
+    config: &Config,
+) -> Result<(String, Vec<u8>), PanelError> {
+    let app_root = resolve_app_root(app_id, store, config)?;
+    let rel = decode_hex_path(file_id)?;
+    let leaf = resolve_leaf_allowing_symlink(&app_root, &rel)?;
+    let leaf_meta = std::fs::symlink_metadata(&leaf)
+        .map_err(|_| PanelError::NotFound("file does not exist".to_string()))?;
+    if leaf_meta.file_type().is_symlink() {
+        return Err(PanelError::Forbidden(
+            "downloading symbolic links directly is forbidden".to_string(),
+        ));
+    }
+    let target = resolve_under_app_root(&app_root, &rel)?;
+    let meta = std::fs::symlink_metadata(target.as_path())
+        .map_err(|_| PanelError::NotFound("file does not exist".to_string()))?;
+    if !meta.is_file() {
+        return Err(PanelError::Validation(
+            "target path is a directory; compress to .zip first to download".to_string(),
+        ));
+    }
+    if meta.len() > MAX_DOWNLOAD_FILE_BYTES {
+        return Err(PanelError::Validation(format!(
+            "file exceeds maximum download size of {} MiB",
+            MAX_DOWNLOAD_FILE_BYTES / (1024 * 1024)
+        )));
+    }
+    let file_name = target
+        .as_path()
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download.bin")
+        .to_string();
+    let bytes = std::fs::read(target.as_path())?;
+    Ok((file_name, bytes))
+}
+
+/// Applies an explicit octal permission mode (`0600`..`0777`) to a single file or directory
+/// (optionally recursively for directories, skipping symlinks).
+pub fn chmod_node(
+    app_id: &str,
+    file_id: &str,
+    permissions_raw: &str,
+    recursive: bool,
+    dir_opt: Option<&str>,
+    store: &ModuleStore,
+    config: &Config,
+) -> Result<Vec<WebFileNode>, PanelError> {
+    let app_root = resolve_app_root(app_id, store, config)?;
+    let rel = decode_hex_path(file_id)?;
+    let mode = OctalMode::parse(permissions_raw)?.mode();
+
+    let leaf = resolve_leaf_allowing_symlink(&app_root, &rel)?;
+    let leaf_meta = std::fs::symlink_metadata(&leaf)
+        .map_err(|_| PanelError::NotFound("target entry does not exist".to_string()))?;
+    if leaf_meta.file_type().is_symlink() {
+        return Err(PanelError::Forbidden(
+            "changing permissions on symbolic links is forbidden".to_string(),
+        ));
+    }
+    let target = resolve_under_app_root(&app_root, &rel)?;
+    let meta = std::fs::symlink_metadata(target.as_path())
+        .map_err(|_| PanelError::NotFound("target entry does not exist".to_string()))?;
+    std::fs::set_permissions(target.as_path(), std::fs::Permissions::from_mode(mode))?;
+
+    if recursive && meta.is_dir() {
+        let mut stack = vec![target.as_path().to_path_buf()];
+        let mut count = 0usize;
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                count += 1;
+                if count > MAX_LIST_NODES {
+                    break;
+                }
+                let p = entry.path();
+                let Ok(m) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if m.file_type().is_symlink() {
+                    continue;
+                }
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode))?;
+                if m.is_dir() {
+                    stack.push(p);
+                }
+            }
+        }
+    }
+
+    list_files_in_dir(app_id, dir_opt, store, config)
+}
+
+fn copy_entry_recursive_no_symlinks(
+    src: &Path,
+    dst: &Path,
+    budget: &mut usize,
+) -> Result<(), PanelError> {
+    if *budget == 0 {
+        return Err(PanelError::Validation(format!(
+            "copy exceeded maximum node limit ({MAX_LIST_NODES})"
+        )));
+    }
+    *budget -= 1;
+
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        let dir_mode = (meta.permissions().mode() & 0o777).max(0o700);
+        std::fs::create_dir_all(dst)?;
+        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(dir_mode))?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let child_src = entry.path();
+            let child_dst = dst.join(entry.file_name());
+            copy_entry_recursive_no_symlinks(&child_src, &child_dst, budget)?;
+        }
+    } else if meta.is_file() {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(src, dst)?;
+        let file_mode = meta.permissions().mode() & 0o777;
+        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(file_mode))?;
+    }
+    Ok(())
+}
+
+fn unique_duplicate_filename(dest_dir: &Path, original_name: &str) -> Result<String, PanelError> {
+    let (stem, ext) = match original_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, format!(".{e}")),
+        _ => (original_name, String::new()),
+    };
+    for idx in 1..=200u32 {
+        let suffix = if idx == 1 {
+            "-copy".to_string()
+        } else {
+            format!("-copy-{idx}")
+        };
+        let candidate = format!("{stem}{suffix}{ext}");
+        if candidate.len() <= 128 && std::fs::symlink_metadata(dest_dir.join(&candidate)).is_err() {
+            return validate_single_filename(&candidate);
+        }
+    }
+    Err(PanelError::Conflict(
+        "too many duplicate copies exist in target directory".to_string(),
+    ))
+}
+
+/// Copies (or duplicates) or moves one or more files/directories into `target_dir` inside `SafePath`.
+pub fn transfer_nodes(
+    app_id: &str,
+    file_ids: &[String],
+    target_dir: &str,
+    is_move: bool,
+    current_dir: Option<&str>,
+    store: &ModuleStore,
+    config: &Config,
+) -> Result<(Vec<String>, Vec<WebFileNode>), PanelError> {
+    if file_ids.is_empty() {
+        return Err(PanelError::Validation(
+            "at least one fileId is required".to_string(),
+        ));
+    }
+    if file_ids.len() > 500 {
+        return Err(PanelError::Validation(
+            "cannot transfer more than 500 entries at once".to_string(),
+        ));
+    }
+    let app_root = resolve_app_root(app_id, store, config)?;
+    let canon_root = std::fs::canonicalize(app_root.as_path())?;
+    let clean_target_dir = normalize_virtual_dir(target_dir)?;
+    let dest_dir_safe = resolve_under_app_root(&app_root, &clean_target_dir)?;
+    std::fs::create_dir_all(dest_dir_safe.as_path())?;
+    let canon_dest_dir = std::fs::canonicalize(dest_dir_safe.as_path())?;
+    if !canon_dest_dir.starts_with(&canon_root) {
+        return Err(PanelError::Forbidden(
+            "target directory escapes website root".to_string(),
+        ));
+    }
+
+    let mut affected_rels = Vec::with_capacity(file_ids.len() * 2);
+    let mut budget = MAX_LIST_NODES;
+
+    for fid in file_ids {
+        let src_rel = decode_hex_path(fid)?;
+        let src_leaf = resolve_leaf_allowing_symlink(&app_root, &src_rel)?;
+        let leaf_meta = std::fs::symlink_metadata(&src_leaf)
+            .map_err(|_| PanelError::NotFound(format!("source '{src_rel}' not found")))?;
+        if leaf_meta.file_type().is_symlink() {
+            return Err(PanelError::Forbidden(
+                "copying or moving symbolic links is forbidden".to_string(),
+            ));
+        }
+        let src_safe = resolve_under_app_root(&app_root, &src_rel)?;
+        let src_path = src_safe.as_path();
+        if src_path == canon_root || src_path == app_root.as_path() {
+            return Err(PanelError::Forbidden(
+                "cannot copy or move website root directory itself".to_string(),
+            ));
+        }
+        let meta = std::fs::symlink_metadata(src_path)
+            .map_err(|_| PanelError::NotFound(format!("source '{src_rel}' not found")))?;
+        let base_name = src_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| PanelError::Validation("invalid source filename".to_string()))?;
+        let clean_name = validate_single_filename(base_name)?;
+
+        let same_parent = src_path.parent().map(|p| p == canon_dest_dir).unwrap_or(false);
+        if is_move && same_parent {
+            continue;
+        }
+        let final_name = if !is_move && same_parent {
+            unique_duplicate_filename(&canon_dest_dir, &clean_name)?
+        } else {
+            clean_name
+        };
+
+        let dst_rel = if clean_target_dir.is_empty() {
+            final_name
+        } else {
+            format!("{clean_target_dir}/{final_name}")
+        };
+        let dst_safe = resolve_under_app_root(&app_root, &dst_rel)?;
+        let dst_path = dst_safe.as_path();
+
+        if meta.is_dir() && (dst_path == src_path || dst_path.starts_with(src_path)) {
+            return Err(PanelError::Validation(
+                "cannot copy or move a directory into itself".to_string(),
+            ));
+        }
+        if std::fs::symlink_metadata(dst_path).is_ok() {
+            return Err(PanelError::Conflict(format!(
+                "destination '{dst_rel}' already exists"
+            )));
+        }
+
+        if is_move {
+            if std::fs::rename(src_path, dst_path).is_err() {
+                copy_entry_recursive_no_symlinks(src_path, dst_path, &mut budget)?;
+                force_remove_entry(src_path)?;
+            }
+            affected_rels.push(src_rel);
+            affected_rels.push(dst_rel);
+        } else {
+            copy_entry_recursive_no_symlinks(src_path, dst_path, &mut budget)?;
+            affected_rels.push(dst_rel);
+        }
+    }
+
+    let nodes = list_files_in_dir(app_id, current_dir, store, config)?;
+    Ok((affected_rels, nodes))
 }
 
 /// Atomically writes raw uploaded bytes (up to 64 MiB) inside the application's `SafePath` web root.
