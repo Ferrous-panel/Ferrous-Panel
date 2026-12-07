@@ -68,16 +68,55 @@ fn is_php_runtime(fw: WebsiteRuntimeType) -> bool {
     )
 }
 
-fn bun_binary_path() -> &'static str {
-    AllowedBinary::Bun
-        .resolved_path_str()
-        .unwrap_or("/usr/local/bin/bun")
+fn is_pure_reverse_proxy(fw: WebsiteRuntimeType) -> bool {
+    matches!(fw, WebsiteRuntimeType::ReverseProxy)
 }
 
-fn deno_binary_path() -> &'static str {
-    AllowedBinary::Deno
+fn is_python_runtime(fw: WebsiteRuntimeType) -> bool {
+    matches!(
+        fw,
+        WebsiteRuntimeType::PythonFastApi
+            | WebsiteRuntimeType::PythonDjango5
+            | WebsiteRuntimeType::PythonFlask3
+    )
+}
+
+fn is_go_runtime(fw: WebsiteRuntimeType) -> bool {
+    matches!(fw, WebsiteRuntimeType::GoFiber | WebsiteRuntimeType::GoGin)
+}
+
+/// Ensures binaries installed under `/root/.bun` or `/root/.deno` are mirrored to `/usr/local/bin/` (`0755`)
+/// so `User=www-data` systemd services never fail with `203/EXEC (Permission denied)`.
+fn sync_world_executable_runtime_bin(candidate: &str, dest_name: &str) -> String {
+    if candidate.starts_with("/root/") {
+        let dest = Path::new("/usr/local/bin").join(dest_name);
+        if dest.is_file() {
+            return dest.display().to_string();
+        }
+        if Path::new(candidate).is_file() && std::fs::copy(candidate, &dest).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
+            }
+            return dest.display().to_string();
+        }
+    }
+    candidate.to_string()
+}
+
+fn bun_binary_path() -> String {
+    let raw = AllowedBinary::Bun
         .resolved_path_str()
-        .unwrap_or("/usr/local/bin/deno")
+        .unwrap_or("/usr/local/bin/bun");
+    sync_world_executable_runtime_bin(raw, "bun")
+}
+
+fn deno_binary_path() -> String {
+    let raw = AllowedBinary::Deno
+        .resolved_path_str()
+        .unwrap_or("/usr/local/bin/deno");
+    sync_world_executable_runtime_bin(raw, "deno")
 }
 
 /// Detects the compiled release binary inside `<working_dir>/target/release/` from `Cargo.toml`.
@@ -142,13 +181,15 @@ fn detect_rust_release_binary(working_dir: &Path) -> Option<PathBuf> {
 /// Automatically normalizes framework execution commands:
 /// - Converts legacy `node`/`npm`/`pnpm`/`yarn`/`npx` commands (or empty JS exec commands)
 ///   into Zero-Node.js native `bun --bun` / `deno` commands.
-/// - Auto-resolves compiled `target/release/<bin>` binaries for Rust frameworks.
+/// - Auto-resolves compiled `target/release/<bin>` binaries for Rust, `.venv` / Python commands, and Go binaries.
 fn normalize_zero_node_exec_command(
     framework: WebsiteRuntimeType,
     raw_exec: &str,
     working_dir: &Path,
+    internal_port: u16,
 ) -> (String, Option<String>) {
     let trimmed = raw_exec.trim();
+    let dir_str = working_dir.display();
 
     if is_rust_runtime(framework) {
         if let Some(detected_bin) = detect_rust_release_binary(working_dir) {
@@ -169,13 +210,65 @@ fn normalize_zero_node_exec_command(
         return (trimmed.to_string(), None);
     }
 
+    if is_python_runtime(framework) && (trimmed.is_empty() || trimmed == "/usr/bin/env") {
+        let venv_py = working_dir.join(".venv/bin/python3");
+        let py_bin = if venv_py.is_file() {
+            venv_py.display().to_string()
+        } else {
+            "/usr/bin/python3".to_string()
+        };
+        let venv_uvicorn = working_dir.join(".venv/bin/uvicorn");
+        let cmd = if working_dir.join("manage.py").is_file() {
+            format!("{py_bin} {dir_str}/manage.py runserver 127.0.0.1:{internal_port} --noreload")
+        } else if venv_uvicorn.is_file() && working_dir.join("main.py").is_file() {
+            format!(
+                "{} main:app --host 127.0.0.1 --port {internal_port}",
+                venv_uvicorn.display()
+            )
+        } else if venv_uvicorn.is_file() && working_dir.join("app.py").is_file() {
+            format!(
+                "{} app:app --host 127.0.0.1 --port {internal_port}",
+                venv_uvicorn.display()
+            )
+        } else if working_dir.join("main.py").is_file() {
+            format!("{py_bin} {dir_str}/main.py")
+        } else if working_dir.join("app.py").is_file() {
+            format!("{py_bin} {dir_str}/app.py")
+        } else {
+            format!("{py_bin} -m http.server {internal_port} --bind 127.0.0.1")
+        };
+        return (
+            cmd.clone(),
+            Some(format!("Python runtime command auto-configured: {cmd}")),
+        );
+    }
+
+    if is_go_runtime(framework) && (trimmed.is_empty() || trimmed == "/usr/bin/env") {
+        for cand in ["app", "server", "main"] {
+            let bin_path = working_dir.join(cand);
+            if bin_path.is_file() {
+                let s = bin_path.display().to_string();
+                return (
+                    s.clone(),
+                    Some(format!("Go compiled binary auto-detected -> {s}")),
+                );
+            }
+        }
+        if working_dir.join("go.mod").is_file() || working_dir.join("main.go").is_file() {
+            if let Some(go_bin) = AllowedBinary::Go.resolved_path_str() {
+                let cmd = format!("{go_bin} run .");
+                return (cmd.clone(), Some(format!("Go module start command: {cmd}")));
+            }
+        }
+        return (trimmed.to_string(), None);
+    }
+
     if !is_js_ssr_runtime(framework) {
         return (trimmed.to_string(), None);
     }
 
     let bun = bun_binary_path();
     let deno = deno_binary_path();
-    let dir_str = working_dir.display();
 
     if trimmed.is_empty() || trimmed == "/usr/bin/env" {
         let default_cmd = match framework {
@@ -210,7 +303,7 @@ fn normalize_zero_node_exec_command(
                 } else if package_json_has_script(working_dir, "start") {
                     format!("{bun} --bun run start")
                 } else if package_json_has_script(working_dir, "preview") {
-                    format!("{bun} --bun run preview -- --host 127.0.0.1")
+                    format!("{bun} --bun run preview -- --host 127.0.0.1 --port {internal_port}")
                 } else {
                     format!("{bun} {dir_str}/dist/server/entry.mjs")
                 }
@@ -330,6 +423,10 @@ fn ensure_default_js_envs(
     internal_port: u16,
     envs: &mut Vec<(String, String)>,
 ) {
+    if is_static_runtime(framework) || is_php_runtime(framework) || is_pure_reverse_proxy(framework)
+    {
+        return;
+    }
     let port_str = internal_port.to_string();
     if is_js_ssr_runtime(framework) {
         let defaults = [
@@ -352,6 +449,18 @@ fn ensure_default_js_envs(
             ("ROCKET_PORT", port_str.as_str()),
             ("ROCKET_ADDRESS", "127.0.0.1"),
             ("RUST_LOG", "info"),
+        ];
+        for (k, v) in defaults {
+            if !envs.iter().any(|(ek, _)| ek == k) {
+                envs.push((k.to_string(), v.to_string()));
+            }
+        }
+    } else {
+        let url_val = format!("http://127.0.0.1:{port_str}");
+        let defaults = [
+            ("PORT", port_str.as_str()),
+            ("HOST", "127.0.0.1"),
+            ("ASPNETCORE_URLS", url_val.as_str()),
         ];
         for (k, v) in defaults {
             if !envs.iter().any(|(ek, _)| ek == k) {
@@ -843,7 +952,7 @@ pub fn render_systemd_unit(
         out.push_str("Environment=\"PATH=/usr/local/bin:/usr/bin:/bin\"\n");
     }
     if !env_vars.iter().any(|(k, _)| k == "HOME") {
-        out.push_str("Environment=\"HOME=/tmp\"\n");
+        out.push_str("Environment=\"HOME=/var/www\"\n");
     }
     for (k, v) in env_vars {
         let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
@@ -930,6 +1039,16 @@ async fn verify_unit_active_or_journal(
     })
 }
 
+fn host_has_ssh_deploy_key() -> bool {
+    [
+        "/root/.ssh/id_ed25519",
+        "/root/.ssh/id_rsa",
+        "/root/.ssh/id_ecdsa",
+    ]
+    .iter()
+    .any(|p| Path::new(p).is_file())
+}
+
 fn normalize_git_repo_and_branch(
     repo_raw: &str,
     branch_raw: &str,
@@ -937,26 +1056,33 @@ fn normalize_git_repo_and_branch(
     let trimmed = validate_no_flag_injection(repo_raw, "gitRepoUrl")?;
     let mut url = trimmed.trim_end_matches('/').to_string();
     let mut extracted_branch: Option<String> = None;
+    let keep_ssh = host_has_ssh_deploy_key();
 
-    // Convert SSH `git@github.com:owner/repo.git` to `https://github.com/owner/repo.git`
-    if let Some(rest) = url.strip_prefix("git@") {
-        if let Some((host, path)) = rest.split_once(':') {
-            if !host.is_empty() && !path.is_empty() {
-                url = format!("https://{host}/{}", path.trim_start_matches('/'));
+    // Convert SSH `git@github.com:owner/repo.git` to `https://` ONLY when no host SSH key is configured
+    if !keep_ssh {
+        if let Some(rest) = url.strip_prefix("git@") {
+            if let Some((host, path)) = rest.split_once(':') {
+                if !host.is_empty() && !path.is_empty() {
+                    url = format!("https://{host}/{}", path.trim_start_matches('/'));
+                }
             }
-        }
-    } else if let Some(rest) = url.strip_prefix("ssh://git@") {
-        if let Some((host, path)) = rest.split_once('/') {
-            if !host.is_empty() && !path.is_empty() {
-                let clean_host = host.split(':').next().unwrap_or(host);
-                url = format!("https://{clean_host}/{path}");
+        } else if let Some(rest) = url.strip_prefix("ssh://git@") {
+            if let Some((host, path)) = rest.split_once('/') {
+                if !host.is_empty() && !path.is_empty() {
+                    let clean_host = host.split(':').next().unwrap_or(host);
+                    url = format!("https://{clean_host}/{path}");
+                }
             }
         }
     }
 
-    if !url.starts_with("https://") && !url.starts_with("http://") {
+    if !url.starts_with("https://")
+        && !url.starts_with("http://")
+        && !url.starts_with("git@")
+        && !url.starts_with("ssh://")
+    {
         return Err(PanelError::Validation(
-            "gitRepoUrl must start with https://, http://, or git@".to_string(),
+            "gitRepoUrl must start with https://, http://, ssh://, or git@".to_string(),
         ));
     }
 
@@ -1035,7 +1161,13 @@ async fn clone_or_sync_git_repository(
     }
 
     std::fs::create_dir_all(working_dir)?;
-    let git_env = [("GIT_TERMINAL_PROMPT", "0")];
+    let git_env = [
+        ("GIT_TERMINAL_PROMPT", "0"),
+        (
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
+        ),
+    ];
 
     if working_dir.join(".git").exists() {
         let _ = executor
@@ -1251,25 +1383,46 @@ async fn clone_or_sync_git_repository(
                 ),
             });
         }
-        let reset_out = executor
+        // Remove FerrousPanel-generated placeholder index file if present so untracked index.html never shadows index.php
+        for cand in ["index.html", "index.php"] {
+            let p = working_dir.join(cand);
+            if let Ok(raw) = std::fs::read_to_string(&p) {
+                if raw.contains("FerrousPanel") || raw.contains("Ferrous Edge") {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+        let checkout_branch = branch_opt.as_deref().unwrap_or("main");
+        let checkout_out = executor
             .run_with_env(
                 AllowedBinary::Git,
-                &["reset", "--hard", "FETCH_HEAD"],
+                &["checkout", "-B", checkout_branch, "FETCH_HEAD"],
                 &git_env,
                 Some(working_dir),
                 SYSTEMD_TIMEOUT,
             )
             .await?;
-        if !reset_out.success {
-            return Err(PanelError::CommandFailed {
-                binary: "git",
-                exit_code: reset_out.exit_code,
-                stderr: reset_out.stderr,
-            });
+        if !checkout_out.success {
+            let reset_out = executor
+                .run_with_env(
+                    AllowedBinary::Git,
+                    &["reset", "--hard", "FETCH_HEAD"],
+                    &git_env,
+                    Some(working_dir),
+                    SYSTEMD_TIMEOUT,
+                )
+                .await?;
+            if !reset_out.success {
+                return Err(PanelError::CommandFailed {
+                    binary: "git",
+                    exit_code: reset_out.exit_code,
+                    stderr: reset_out.stderr,
+                });
+            }
         }
     }
 
-    let effective_branch = branch_opt.unwrap_or_else(|| "default".to_string());
+    let effective_branch = branch_opt.unwrap_or_else(|| "main".to_string());
     Ok((
         safe_repo.clone(),
         effective_branch.clone(),
@@ -1688,6 +1841,114 @@ pub async fn list_apps(
     Ok(enriched)
 }
 
+fn generate_app_db_password() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 16];
+    if rand::rngs::OsRng.try_fill_bytes(&mut bytes).is_ok() {
+        let mut s = String::with_capacity(32);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(s, "{b:02x}");
+        }
+        s
+    } else {
+        format!("fpDb{:x}9a7c", Utc::now().timestamp_millis())
+    }
+}
+
+fn derive_db_identifier_from_domain(domain: &str, prefix: &str) -> String {
+    let mut slug = String::with_capacity(domain.len());
+    for ch in domain.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.ends_with('_') {
+            slug.push('_');
+        }
+    }
+    let trimmed = slug.trim_matches('_');
+    let base = if trimmed.is_empty() { "app" } else { trimmed };
+    let combined = format!("{prefix}_{base}");
+    combined.chars().take(28).collect()
+}
+
+fn resolve_and_validate_internal_port(
+    framework: WebsiteRuntimeType,
+    requested_port: u16,
+    existing_apps: &[ManagedApp],
+    panel_port: u16,
+) -> Result<u16, PanelError> {
+    if is_static_runtime(framework) || is_php_runtime(framework) {
+        return Ok(requested_port);
+    }
+
+    let reserved = [
+        22u16, 25, 53, 80, 443, 888, 3306, 5432, 18889, 18890, panel_port,
+    ];
+
+    if requested_port == 0 {
+        let (range_start, range_end) = if is_js_ssr_runtime(framework) {
+            (3001u16, 3999u16)
+        } else if is_python_runtime(framework) {
+            (8001u16, 8079u16)
+        } else {
+            (8081u16, 8999u16)
+        };
+        for cand in range_start..=range_end {
+            if reserved.contains(&cand) {
+                continue;
+            }
+            if existing_apps.iter().any(|a| {
+                !is_static_runtime(a.framework)
+                    && !is_php_runtime(a.framework)
+                    && a.internal_port == cand
+            }) {
+                continue;
+            }
+            if std::net::TcpListener::bind(("127.0.0.1", cand)).is_ok() {
+                return Ok(cand);
+            }
+        }
+        return Err(PanelError::Conflict(
+            "no free internal loopback port available in automatic range".to_string(),
+        ));
+    }
+
+    if reserved.contains(&requested_port) {
+        return Err(PanelError::Validation(format!(
+            "internalPort {requested_port} is reserved by system/panel services; choose an application port such as 3001..9999"
+        )));
+    }
+
+    let _ = Port::new(requested_port)?;
+
+    if !is_pure_reverse_proxy(framework) {
+        if let Some(conflict) = existing_apps
+            .iter()
+            .find(|a| !a.systemd_unit.is_empty() && a.internal_port == requested_port)
+        {
+            return Err(PanelError::Conflict(format!(
+                "internalPort {requested_port} is already used by website '{}' ({})",
+                conflict.domain, conflict.id
+            )));
+        }
+    }
+
+    Ok(requested_port)
+}
+
+fn unique_app_id_for_domain(domain: &Domain, existing_apps: &[ManagedApp]) -> String {
+    let base = format!("app-{}", domain.as_str().replace('.', "-"));
+    if !existing_apps.iter().any(|a| a.id == base) {
+        return base;
+    }
+    let mut hash: u32 = 2_166_136_261;
+    for b in domain.as_str().as_bytes() {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    format!("{base}-{:04x}", hash & 0xffff)
+}
+
 pub async fn deploy_app(
     req: DeployWebsiteRequest,
     store: &ModuleStore,
@@ -1699,9 +1960,35 @@ pub async fn deploy_app(
     for a in &req.aliases {
         let t = a.trim();
         if !t.is_empty() {
-            parsed_aliases.push(Domain::parse(t)?);
+            let parsed = Domain::parse(t)?;
+            if parsed.as_str() != domain.as_str()
+                && !parsed_aliases
+                    .iter()
+                    .any(|d: &Domain| d.as_str() == parsed.as_str())
+            {
+                parsed_aliases.push(parsed);
+            }
         }
     }
+
+    let existing_apps = store.list_apps()?;
+    if existing_apps
+        .iter()
+        .any(|a| a.domain.eq_ignore_ascii_case(domain.as_str()))
+    {
+        return Err(PanelError::Conflict(format!(
+            "domain '{}' is already configured on this server",
+            domain.as_str()
+        )));
+    }
+
+    let effective_port = resolve_and_validate_internal_port(
+        req.framework,
+        req.internal_port,
+        &existing_apps,
+        config.port,
+    )?;
+    let id = unique_app_id_for_domain(&domain, &existing_apps);
 
     let raw_working = if req.working_dir.trim().is_empty() {
         config.wwwroot.join(domain.as_str()).display().to_string()
@@ -1711,7 +1998,7 @@ pub async fn deploy_app(
     let safe_working = SafePath::under_root(&config.wwwroot, &raw_working)?;
     std::fs::create_dir_all(safe_working.as_path())?;
 
-    let mut clean_envs = Vec::new();
+    let mut clean_envs: Vec<(String, String)> = Vec::new();
     let app_name = if req.name.trim().is_empty() {
         domain.as_str().to_string()
     } else {
@@ -1790,26 +2077,126 @@ pub async fn deploy_app(
         PhpFpmVersion::V83
     };
 
-    // For reverse-proxy runtimes, start systemd unit BEFORE applying the web server vhost
-    // so post-reload HTTP health verification hits a live upstream instead of returning 502.
+    // Provision optional database BEFORE starting the systemd daemon so DATABASE_URL / DB_* env vars are live!
+    let mut linked_db_name = None;
+    if req.create_database {
+        let final_db_name = if req.db_name.trim().is_empty() {
+            derive_db_identifier_from_domain(domain.as_str(), "db")
+        } else {
+            req.db_name.trim().to_string()
+        };
+        let final_db_engine = if req.db_engine.trim().is_empty() {
+            "MariaDB 11.4".to_string()
+        } else {
+            req.db_engine.trim().to_string()
+        };
+        let is_sqlite_engine = final_db_engine.to_ascii_lowercase().contains("sqlite");
+        let is_pg_engine = final_db_engine.to_ascii_lowercase().contains("postgre");
+        let final_db_user = if is_sqlite_engine {
+            "sqlite".to_string()
+        } else if req.db_user.trim().is_empty() {
+            derive_db_identifier_from_domain(domain.as_str(), "u")
+        } else {
+            req.db_user.trim().to_string()
+        };
+        let final_db_pass = if is_sqlite_engine {
+            String::new()
+        } else if req.db_password.trim().is_empty() {
+            generate_app_db_password()
+        } else {
+            req.db_password.clone()
+        };
+
+        crate::modules::databases::create_database(
+            store,
+            webserver.executor().as_ref(),
+            &final_db_name,
+            &final_db_engine,
+            &final_db_user,
+            Some(&final_db_pass),
+            "",
+            &id,
+        )
+        .await?;
+
+        linked_db_name = Some(final_db_name.clone());
+        if is_sqlite_engine {
+            let sqlite_path = config
+                .data_dir
+                .join("sqlite")
+                .join(format!("{final_db_name}.sqlite3"));
+            clean_envs.push(("DB_CONNECTION".to_string(), "sqlite".to_string()));
+            clean_envs.push((
+                "DATABASE_URL".to_string(),
+                format!("sqlite://{}", sqlite_path.display()),
+            ));
+        } else {
+            let db_port = if is_pg_engine { "5432" } else { "3306" };
+            let scheme = if is_pg_engine { "postgres" } else { "mysql" };
+            clean_envs.push(("DB_HOST".to_string(), "127.0.0.1".to_string()));
+            clean_envs.push(("DB_PORT".to_string(), db_port.to_string()));
+            clean_envs.push(("DB_DATABASE".to_string(), final_db_name.clone()));
+            clean_envs.push(("DB_USERNAME".to_string(), final_db_user.clone()));
+            clean_envs.push(("DB_PASSWORD".to_string(), final_db_pass.clone()));
+            clean_envs.push((
+                "DATABASE_URL".to_string(),
+                format!("{scheme}://{final_db_user}:{final_db_pass}@127.0.0.1:{db_port}/{final_db_name}"),
+            ));
+        }
+
+        if config.is_production() && is_pg_engine {
+            let _ = crate::modules::databases::ensure_pgadmin_sso_postgres_account(
+                webserver.executor().as_ref(),
+            )
+            .await;
+            if !Path::new("/var/lib/pgadmin/venv/bin/gunicorn").is_file() {
+                let bg_exec = std::sync::Arc::clone(webserver.executor());
+                tokio::spawn(async move {
+                    let _ = crate::pma_web::install_or_repair_official_pgadmin(bg_exec.as_ref()).await;
+                });
+            }
+        }
+    }
+
+    let daemon_working_dir = {
+        let sub = req.run_sub_dir.trim().trim_start_matches('/').trim_end_matches('/');
+        if !sub.is_empty() && !sub.contains("..") && !sub.contains('\0') {
+            let candidate = safe_working.as_path().join(sub);
+            if candidate.is_dir() && candidate.starts_with(safe_working.as_path()) {
+                candidate
+            } else {
+                safe_working.as_path().to_path_buf()
+            }
+        } else {
+            safe_working.as_path().to_path_buf()
+        }
+    };
+
     let mut systemd_unit = String::new();
     let mut effective_exec_command = req.exec_command.clone();
-    if !is_static_runtime(req.framework) && !is_php_runtime(req.framework) {
-        let (normalized_exec, rewrite_note) =
-            normalize_zero_node_exec_command(req.framework, &req.exec_command, safe_working.as_path());
+    if !is_static_runtime(req.framework)
+        && !is_php_runtime(req.framework)
+        && !is_pure_reverse_proxy(req.framework)
+    {
+        let (normalized_exec, rewrite_note) = normalize_zero_node_exec_command(
+            req.framework,
+            &req.exec_command,
+            &daemon_working_dir,
+            effective_port,
+        );
         if let Some(note) = rewrite_note {
             initial_logs.push(format!("[{}] {note}", Utc::now().to_rfc3339()));
         }
         let exec_start = validate_exec_start(&normalized_exec)?;
         effective_exec_command = exec_start.clone();
-        ensure_default_js_envs(req.framework, req.internal_port, &mut clean_envs);
+        ensure_default_js_envs(req.framework, effective_port, &mut clean_envs);
         let unit = unit_name_for_domain(&domain)?;
         let unit_file = unit.unit_file_name();
         let unit_path = config.systemd_unit_dir.join(&unit_file);
         let unit_content = render_systemd_unit(
             &app_name,
             &domain,
-            safe_working.as_path(),
+            &daemon_working_dir,
             &exec_start,
             req.memory_limit_mb,
             &clean_envs,
@@ -1899,6 +2286,7 @@ pub async fn deploy_app(
             })
             .unwrap_or(false);
     let mut effective_ssl = req.ssl_enabled && cert_ready;
+    let mut effective_force_https = false;
     let mut spec = build_site_spec_for_app(
         domain.clone(),
         parsed_aliases.clone(),
@@ -1906,7 +2294,7 @@ pub async fn deploy_app(
         &config.wwwroot,
         req.framework,
         resolved_php_fpm,
-        req.internal_port,
+        effective_port,
         effective_ssl,
         false,
     )?;
@@ -1963,15 +2351,17 @@ pub async fn deploy_app(
                 .await
             {
                 Ok(status) if status.present => {
+                    let is_self_signed = status.provider.as_deref() == Some("Self-Signed");
                     spec.ssl_enabled = true;
-                    spec.redirect_https = true;
+                    spec.redirect_https = !is_self_signed;
                     if let Ok(ssl_rendered) = webserver
                         .upsert_and_apply_site(&spec, preferred_engine)
                         .await
                     {
                         rendered = ssl_rendered;
                         effective_ssl = true;
-                        issued_le = true;
+                        effective_force_https = !is_self_signed;
+                        issued_le = !is_self_signed;
                         initial_logs.push(format!(
                             "[{}] Issued Let's Encrypt certificate and enabled HTTPS for {}",
                             Utc::now().to_rfc3339(),
@@ -2026,61 +2416,16 @@ pub async fn deploy_app(
         }
     }
 
-    let id = format!("app-{}", domain.as_str().replace('.', "-"));
-    let mut linked_db_name = None;
-    if req.create_database && !req.db_name.trim().is_empty() {
-        let db_user = if req.db_user.trim().is_empty() {
-            req.db_name.trim()
-        } else {
-            req.db_user.trim()
-        };
-        if let Err(err) = crate::modules::databases::create_database(
-            store,
-            webserver.executor().as_ref(),
-            &req.db_name,
-            &req.db_engine,
-            db_user,
-            Some(&req.db_password),
-            "",
-            &id,
-        )
-        .await
-        {
-            if !systemd_unit.is_empty() {
-                let unit_path = config.systemd_unit_dir.join(&systemd_unit);
-                let _ = webserver
-                    .executor()
-                    .run(
-                        AllowedBinary::Systemctl,
-                        &["disable", "--now", &systemd_unit],
-                        SYSTEMD_TIMEOUT,
-                    )
-                    .await;
-                let _ = std::fs::remove_file(&unit_path);
-                let _ = webserver
-                    .executor()
-                    .run(AllowedBinary::Systemctl, &["daemon-reload"], SYSTEMD_TIMEOUT)
-                    .await;
-            }
-            let _ = webserver.remove_and_apply_site(&domain).await;
-            return Err(err);
-        }
-        linked_db_name = Some(req.db_name.trim().to_string());
-        if config.is_production() && req.db_engine.to_ascii_lowercase().contains("postgre") {
-            let _ = crate::modules::databases::ensure_pgadmin_sso_postgres_account(
-                webserver.executor().as_ref(),
-            )
-            .await;
-            if !Path::new("/var/lib/pgadmin/venv/bin/gunicorn").is_file() {
-                let bg_exec = std::sync::Arc::clone(webserver.executor());
-                tokio::spawn(async move {
-                    let _ = crate::pma_web::install_or_repair_official_pgadmin(bg_exec.as_ref()).await;
-                });
-            }
-        }
-    }
+    let persisted_envs: Vec<EnvVar> = clean_envs
+        .into_iter()
+        .map(|(key, value)| EnvVar { key, value })
+        .collect();
+    let runtime_ver = if is_php_runtime(req.framework) {
+        resolved_php_fpm.version_str().to_string()
+    } else {
+        String::new()
+    };
 
-    clean_envs.clear();
     let app = ManagedApp {
         id: id.clone(),
         name: app_name,
@@ -2089,10 +2434,10 @@ pub async fn deploy_app(
             EngineKind::Ferrousx => WebServerEngineType::FerrousX,
             EngineKind::Nginx => WebServerEngineType::Nginx,
         }),
-        runtime_version: String::new(),
+        runtime_version: runtime_ver,
         domain: domain.as_str().to_string(),
         aliases: parsed_aliases.iter().map(|d| d.as_str().to_string()).collect(),
-        internal_port: req.internal_port,
+        internal_port: effective_port,
         working_dir: safe_working.as_path().display().to_string(),
         run_sub_dir: req.run_sub_dir,
         exec_command: effective_exec_command,
@@ -2105,7 +2450,7 @@ pub async fn deploy_app(
         ssl_enabled: effective_ssl,
         ssl_issuer: "None".to_string(),
         ssl_expiry_days: 0,
-        force_https: false,
+        force_https: effective_force_https,
         http3_quic: req.http3_quic,
         websocket_enabled: req.websocket_enabled,
         rate_limit_rps: req.rate_limit_rps,
@@ -2137,7 +2482,7 @@ pub async fn deploy_app(
         redirects: None,
         hotlink_protection: None,
         directory_auth: None,
-        env_vars: Vec::new(),
+        env_vars: persisted_envs,
         logs: initial_logs,
         systemd_unit,
         nginx_vhost: rendered.config_path.display().to_string(),
@@ -2208,6 +2553,12 @@ pub async fn app_action(
                     spec.http3_quic = app.http3_quic;
                     spec.websocket_enabled = app.websocket_enabled;
                     spec.rate_limit_rps = app.rate_limit_rps;
+                    map_site_rules_to_spec(
+                        &mut spec,
+                        app.redirects.as_deref(),
+                        app.hotlink_protection.as_ref(),
+                        app.directory_auth.as_deref(),
+                    );
                     if let Ok(rendered) = webserver.upsert_and_apply_site(&spec, None).await {
                         app.url_rewrite_rules = rendered.content;
                         app.nginx_vhost = rendered.config_path.display().to_string();
@@ -2384,6 +2735,12 @@ pub async fn git_deploy_app(
                 spec.http3_quic = app.http3_quic;
                 spec.websocket_enabled = app.websocket_enabled;
                 spec.rate_limit_rps = app.rate_limit_rps;
+                map_site_rules_to_spec(
+                    &mut spec,
+                    app.redirects.as_deref(),
+                    app.hotlink_protection.as_ref(),
+                    app.directory_auth.as_deref(),
+                );
                 if let Ok(rendered) = webserver.upsert_and_apply_site(&spec, None).await {
                     app.url_rewrite_rules = rendered.content;
                     app.nginx_vhost = rendered.config_path.display().to_string();
@@ -2465,13 +2822,17 @@ pub async fn update_app_config(
     }
 
     let domain = Domain::parse(&app.domain)?;
+    let safe_working = SafePath::under_root(&config.wwwroot, &app.working_dir)?;
     if !app.systemd_unit.is_empty() {
         let unit = ServiceName::parse(&app.systemd_unit)?;
         let unit_file = unit.unit_file_name();
         let unit_path = config.systemd_unit_dir.join(&unit_file);
-        let safe_working = SafePath::under_root(&config.wwwroot, &app.working_dir)?;
-        let (normalized_exec, _) =
-            normalize_zero_node_exec_command(app.framework, &app.exec_command, safe_working.as_path());
+        let (normalized_exec, _) = normalize_zero_node_exec_command(
+            app.framework,
+            &app.exec_command,
+            safe_working.as_path(),
+            app.internal_port,
+        );
         let exec_start = validate_exec_start(&normalized_exec)?;
         app.exec_command = exec_start.clone();
         ensure_default_js_envs(app.framework, app.internal_port, &mut validated_envs);
@@ -2510,6 +2871,11 @@ pub async fn update_app_config(
         }
     }
 
+    let prev_rps = app.rate_limit_rps;
+    let prev_ssl = app.ssl_enabled;
+    let prev_h3 = app.http3_quic;
+    let prev_ws = app.websocket_enabled;
+
     app.workers = workers;
     app.memory_limit_mb = memory_limit_mb;
     app.rate_limit_rps = rate_limit_rps;
@@ -2528,6 +2894,45 @@ pub async fn update_app_config(
         app.websocket_enabled = ws;
     }
     app.env_vars = env_vars;
+
+    let vhost_changed = app.rate_limit_rps != prev_rps
+        || app.ssl_enabled != prev_ssl
+        || app.http3_quic != prev_h3
+        || app.websocket_enabled != prev_ws;
+
+    // Re-render and apply vhost when rate_limit_rps, ssl_enabled, http3_quic, or websocket_enabled changed
+    if vhost_changed {
+        if let Ok(aliases) = parse_app_aliases(&app) {
+            let effective_doc_root =
+                resolve_effective_doc_root(safe_working.as_path(), &app.run_sub_dir, app.framework);
+            if let Ok(mut spec) = build_site_spec_for_app(
+                domain,
+                aliases,
+                &effective_doc_root,
+                &config.wwwroot,
+                app.framework,
+                php_fpm_from_tag(app.php_version),
+                app.internal_port,
+                app.ssl_enabled,
+                app.force_https,
+            ) {
+                spec.http3_quic = if app.ssl_enabled { app.http3_quic } else { false };
+                spec.websocket_enabled = app.websocket_enabled;
+                spec.rate_limit_rps = app.rate_limit_rps;
+                map_site_rules_to_spec(
+                    &mut spec,
+                    app.redirects.as_deref(),
+                    app.hotlink_protection.as_ref(),
+                    app.directory_auth.as_deref(),
+                );
+                if let Ok(rendered) = webserver.upsert_and_apply_site(&spec, None).await {
+                    app.url_rewrite_rules = rendered.content;
+                    app.nginx_vhost = rendered.config_path.display().to_string();
+                }
+            }
+        }
+    }
+
     store.upsert_app(&app)?;
 
     Ok(enrich_app(app, config, webserver).await)
@@ -2565,7 +2970,7 @@ pub async fn update_site_settings(
         false
     };
     let next_h3 = if next_ssl {
-        http3_quic.unwrap_or(false)
+        http3_quic.unwrap_or(app.http3_quic)
     } else {
         false
     };
@@ -2781,7 +3186,7 @@ async fn apply_app_ssl_vhost(
     let effective_doc_root =
         resolve_effective_doc_root(working.as_path(), &app.run_sub_dir, app.framework);
     let effective_force = if ssl_enabled { force_https } else { false };
-    let effective_h3 = false;
+    let effective_h3 = if ssl_enabled { app.http3_quic } else { false };
 
     let mut spec = build_site_spec_for_app(
         domain,
@@ -3303,6 +3708,17 @@ pub async fn delete_app(
     config: &Config,
     webserver: &WebServerManager,
 ) -> Result<Vec<ManagedApp>, PanelError> {
+    delete_app_with_options(id, false, false, store, config, webserver).await
+}
+
+pub async fn delete_app_with_options(
+    id: &str,
+    delete_files: bool,
+    delete_db: bool,
+    store: &ModuleStore,
+    config: &Config,
+    webserver: &WebServerManager,
+) -> Result<Vec<ManagedApp>, PanelError> {
     let app = store
         .get_app(id)?
         .ok_or_else(|| PanelError::NotFound(format!("application '{id}' not found")))?;
@@ -3333,6 +3749,45 @@ pub async fn delete_app(
     }
 
     let _ = webserver.remove_and_apply_site(&domain).await;
+    let htpasswd_path = Path::new("/etc/nginx/htpasswd").join(format!("{}.htpasswd", domain.as_str()));
+    if htpasswd_path.is_file() {
+        let _ = std::fs::remove_file(htpasswd_path);
+    }
+
+    if let Ok(all_dbs) = store.list_databases() {
+        for mut db in all_dbs {
+            let matches_link = db.linked_app_id == app.id
+                || app
+                    .linked_db_name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&db.name));
+            if !matches_link {
+                continue;
+            }
+            if delete_db {
+                let _ = crate::modules::databases::delete_database(
+                    store,
+                    webserver.executor().as_ref(),
+                    &db.id,
+                )
+                .await;
+            } else if !db.linked_app_id.is_empty() || !db.linked_app_name.is_empty() {
+                db.linked_app_id.clear();
+                db.linked_app_name.clear();
+                let _ = store.insert_database(&db);
+            }
+        }
+    }
+
+    if delete_files {
+        if let Ok(safe_working) = SafePath::under_root(&config.wwwroot, &app.working_dir) {
+            let canon_root = std::fs::canonicalize(&config.wwwroot).unwrap_or_else(|_| config.wwwroot.clone());
+            if safe_working.as_path() != canon_root && safe_working.as_path() != config.wwwroot.as_path() {
+                let _ = std::fs::remove_dir_all(safe_working.as_path());
+            }
+        }
+    }
+
     store.delete_app(id)?;
     list_apps(store, config, webserver).await
 }

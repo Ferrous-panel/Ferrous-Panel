@@ -880,10 +880,11 @@ export async function renderSettingsJobs(container) {
   const pollUpdaterUntilReady = async () => {
     const deadline = Date.now() + 180000;
     let sawRestart = false;
-    while (Date.now() < deadline) {
+    while (Date.now() < deadline && state.user) {
       await new Promise((r) => setTimeout(r, 1500));
+      if (!state.user) return;
       try {
-        const st = await api('GET', '/api/system/update-status');
+        const st = await api('GET', '/api/system/update-status', undefined, { noCache: true });
         applyUpdateStatusDom(st);
         if (!st.updaterRunning) {
           if (sawRestart) {
@@ -899,7 +900,9 @@ export async function renderSettingsJobs(container) {
         sawRestart = true;
       }
     }
-    toast('Tiến trình cập nhật đang chạy nền; kiểm tra log bằng `journalctl -u ferrous-panel-updater -f`.', 'warn');
+    if (state.user) {
+      toast('Tiến trình cập nhật đang chạy nền; kiểm tra log bằng `journalctl -u ferrous-panel-updater -f`.', 'warn');
+    }
   };
 
   const checkUpdBtn = document.getElementById('upd-check-btn');
@@ -1084,24 +1087,155 @@ export async function renderSysops(container) {
     });
   }
 
+  function getFilteredLists() {
+    const procs = Array.isArray(data.processes) ? data.processes : [];
+    const ports = Array.isArray(data.ports) ? data.ports : [];
+    const services = Array.isArray(data.services) ? data.services : [];
+    const q = search.trim().toLowerCase();
+    return {
+      procs,
+      ports,
+      services,
+      filteredProcs: q
+        ? procs.filter((p) => String(p.pid).includes(q) || String(p.name || '').toLowerCase().includes(q) || String(p.user || '').toLowerCase().includes(q) || String(p.command || '').toLowerCase().includes(q))
+        : procs,
+      filteredPorts: q
+        ? ports.filter((p) => String(p.port).includes(q) || String(p.process || '').toLowerCase().includes(q) || String(p.localAddr || '').toLowerCase().includes(q))
+        : ports,
+      filteredServices: q
+        ? services.filter((s) => String(s.unit || '').toLowerCase().includes(q) || String(s.description || '').toLowerCase().includes(q) || String(s.activeState || '').toLowerCase().includes(q))
+        : services,
+    };
+  }
+
+  function buildProcRows(list) {
+    if (!list.length) return '<tr><td colspan="7" class="empty-state">Không có tiến trình phù hợp bộ lọc.</td></tr>';
+    return list.map((p) => `
+      <tr>
+        <td class="mono"><strong>${esc(p.pid)}</strong></td>
+        <td class="mono">${esc(p.user)}</td>
+        <td>
+          <div><strong>${esc(p.name)}</strong> ${p.protected ? '<span class="muted">(Được bảo vệ)</span>' : ''}</div>
+          <div class="meta-line mono" style="max-width:440px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(p.command)}">${esc(p.command)}</div>
+        </td>
+        <td class="mono">${esc(p.state)}</td>
+        <td class="right mono"><strong>${esc(p.rssMb)}</strong></td>
+        <td class="right mono">${esc(p.threads)}</td>
+        <td class="right">
+          ${
+            p.protected
+              ? '<span class="muted">Anti-Lockout</span>'
+              : `<div class="row" style="justify-content:flex-end">
+                   <button type="button" class="btn btn-sm" data-proc-sig="TERM" data-pid="${esc(p.pid)}" data-pname="${esc(p.name)}">TERM</button>
+                   <button type="button" class="btn btn-sm btn-danger" data-proc-sig="KILL" data-pid="${esc(p.pid)}" data-pname="${esc(p.name)}">KILL</button>
+                 </div>`
+          }
+        </td>
+      </tr>`).join('');
+  }
+
+  function buildPortRows(list) {
+    if (!list.length) return '<tr><td colspan="6" class="empty-state">Không phát hiện cổng lắng nghe nào (hoặc thiếu lệnh ss).</td></tr>';
+    return list.map((p) => `
+      <tr>
+        <td class="mono"><strong>${esc(String(p.protocol || '').toUpperCase())}</strong></td>
+        <td class="mono">${esc(p.localAddr)}</td>
+        <td class="mono"><strong>:${esc(p.port)}</strong></td>
+        <td class="mono">${esc(p.process)}</td>
+        <td class="mono">${esc(p.pid ?? '—')}</td>
+        <td><span class="${statusClass(p.state === 'LISTEN' ? 'active' : 'running')}">${esc(p.state)}</span></td>
+      </tr>`).join('');
+  }
+
+  function buildServiceRows(list) {
+    if (!list.length) return '<tr><td colspan="4" class="empty-state">Không tải được danh sách dịch vụ systemd.</td></tr>';
+    return list.map((s) => `
+      <tr>
+        <td class="mono"><strong>${esc(s.unit)}</strong> ${s.protected ? '<span class="muted">(Core)</span>' : ''}</td>
+        <td><span class="${statusClass(s.activeState)}">${esc(s.activeState)}</span> <span class="muted mono">(${esc(s.subState)})</span></td>
+        <td style="max-width:360px">${esc(s.description)}</td>
+        <td class="right">
+          <div class="row" style="justify-content:flex-end">
+            ${s.activeState !== 'active' ? `<button type="button" class="btn btn-sm btn-primary" data-svc-act="start" data-unit="${esc(s.unit)}">Start</button>` : ''}
+            <button type="button" class="btn btn-sm" data-svc-act="restart" data-unit="${esc(s.unit)}">Restart</button>
+            ${!s.protected && s.activeState === 'active' ? `<button type="button" class="btn btn-sm btn-danger" data-svc-act="stop" data-unit="${esc(s.unit)}">Stop</button>` : ''}
+            <button type="button" class="btn btn-sm" data-svc-logs="${esc(s.unit)}">Nhật ký</button>
+          </div>
+        </td>
+      </tr>`).join('');
+  }
+
+  function bindSysopsRowEvents(tbodyEl) {
+    if (!tbodyEl) return;
+    tbodyEl.querySelectorAll('[data-proc-sig]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const pid = Number(b.dataset.pid);
+        const sig = b.dataset.procSig;
+        const pname = b.dataset.pname || `PID ${pid}`;
+        confirmAction(
+          `Gửi SIG${sig} tới tiến trình`,
+          `Xác nhận gửi tín hiệu SIG${sig} tới tiến trình ${pname} (PID ${pid})?`,
+          () => withBusy(b, async () => {
+            try {
+              const res = await api('POST', `/api/sysops/processes/${pid}/signal`, { signal: sig });
+              toast(res.message || `Đã gửi SIG${sig} tới PID ${pid}.`);
+              data = await api('GET', '/api/sysops/overview', undefined, { noCache: true });
+              draw();
+            } catch (err) { toast(err.message, 'err'); }
+          }),
+          sig === 'KILL',
+        );
+      });
+    });
+
+    tbodyEl.querySelectorAll('[data-svc-act]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const unit = b.dataset.unit;
+        const action = b.dataset.svcAct;
+        const execAction = () => withBusy(b, async () => {
+          try {
+            const res = await api('POST', `/api/sysops/services/${encodeURIComponent(unit)}/action`, { action });
+            toast(res.message || `Đã ${action} ${unit}.`);
+            data = await api('GET', '/api/sysops/overview', undefined, { noCache: true });
+            draw();
+          } catch (err) { toast(err.message, 'err'); }
+        });
+        if (action === 'stop') {
+          confirmAction(`Dừng dịch vụ ${unit}`, `Xác nhận chạy systemctl stop ${unit}?`, execAction, true);
+        } else {
+          execAction();
+        }
+      });
+    });
+
+    tbodyEl.querySelectorAll('[data-svc-logs]').forEach((b) => {
+      b.addEventListener('click', () => openServiceJournalModal(b.dataset.svcLogs));
+    });
+  }
+
+  function updateSysopsTbodyOnly() {
+    const tbody = document.getElementById('sysops-tbody');
+    const countEl = document.getElementById('sysops-count');
+    if (!tbody) return;
+    const { filteredProcs, filteredPorts, filteredServices } = getFilteredLists();
+    if (activeTab === 'processes') {
+      if (countEl) countEl.textContent = String(filteredProcs.length);
+      tbody.innerHTML = buildProcRows(filteredProcs);
+    } else if (activeTab === 'ports') {
+      if (countEl) countEl.textContent = String(filteredPorts.length);
+      tbody.innerHTML = buildPortRows(filteredPorts);
+    } else if (activeTab === 'services') {
+      if (countEl) countEl.textContent = String(filteredServices.length);
+      tbody.innerHTML = buildServiceRows(filteredServices);
+    }
+    bindSysopsRowEvents(tbody);
+  }
+
   function draw() {
     const h = data.host || {};
     const sc = data.sysctl || {};
-    const procs = Array.isArray(data.processes) ? data.processes : [];
-    const ports = Array.isArray(data.ports) ? data.ports : [];
     const disks = Array.isArray(data.disks) ? data.disks : [];
-    const services = Array.isArray(data.services) ? data.services : [];
-    const q = search.trim().toLowerCase();
-
-    const filteredProcs = q
-      ? procs.filter((p) => String(p.pid).includes(q) || String(p.name || '').toLowerCase().includes(q) || String(p.user || '').toLowerCase().includes(q) || String(p.command || '').toLowerCase().includes(q))
-      : procs;
-    const filteredPorts = q
-      ? ports.filter((p) => String(p.port).includes(q) || String(p.process || '').toLowerCase().includes(q) || String(p.localAddr || '').toLowerCase().includes(q))
-      : ports;
-    const filteredServices = q
-      ? services.filter((s) => String(s.unit || '').toLowerCase().includes(q) || String(s.description || '').toLowerCase().includes(q) || String(s.activeState || '').toLowerCase().includes(q))
-      : services;
+    const { procs, ports, services, filteredProcs, filteredPorts, filteredServices } = getFilteredLists();
 
     const loadArr = Array.isArray(h.loadAvg) ? h.loadAvg : [0, 0, 0];
     const memUsedMb = Math.max(0, Number(h.memTotalMb || 0) - Number(h.memAvailableMb || 0));
@@ -1145,14 +1279,14 @@ export async function renderSysops(container) {
           <button type="button" class="tab-btn ${activeTab === 'services' ? 'active' : ''}" data-sysops-tab="services">Dịch vụ Systemd (${services.length})</button>
           <button type="button" class="tab-btn ${activeTab === 'storage' ? 'active' : ''}" data-sysops-tab="storage">Swap, Ổ đĩa &amp; Kernel</button>
         </div>
-        ${activeTab !== 'storage' ? `<input class="input" id="sysops-search" style="max-width:300px" placeholder="Lọc theo PID, tên, cổng hoặc unit…" value="${esc(search)}" />` : ''}
+        ${activeTab !== 'storage' ? `<input type="search" class="input" id="sysops-search" style="max-width:300px" placeholder="Lọc theo PID, tên, cổng hoặc unit…" value="${esc(search)}" />` : ''}
       </div>
 
       ${activeTab === 'processes' ? `
         <section class="surface">
           <div class="surface-head">
             <h2 class="surface-title">Top tiến trình theo RAM (đọc trực tiếp từ /proc)</h2>
-            <span class="meta-line">Hiển thị <strong class="mono">${filteredProcs.length}</strong> tiến trình · Panel PID <span class="mono">${esc(h.panelPid || '—')}</span> được bảo vệ</span>
+            <span class="meta-line">Hiển thị <strong class="mono" id="sysops-count">${filteredProcs.length}</strong> tiến trình · Panel PID <span class="mono">${esc(h.panelPid || '—')}</span> được bảo vệ</span>
           </div>
           <div class="table-wrap">
             <table class="data-table">
@@ -1167,34 +1301,7 @@ export async function renderSysops(container) {
                   <th class="right">Thao tác</th>
                 </tr>
               </thead>
-              <tbody>
-                ${
-                  filteredProcs.length
-                    ? filteredProcs.map((p) => `
-                      <tr>
-                        <td class="mono"><strong>${esc(p.pid)}</strong></td>
-                        <td class="mono">${esc(p.user)}</td>
-                        <td>
-                          <div><strong>${esc(p.name)}</strong> ${p.protected ? '<span class="muted">(Được bảo vệ)</span>' : ''}</div>
-                          <div class="meta-line mono" style="max-width:440px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(p.command)}">${esc(p.command)}</div>
-                        </td>
-                        <td class="mono">${esc(p.state)}</td>
-                        <td class="right mono"><strong>${esc(p.rssMb)}</strong></td>
-                        <td class="right mono">${esc(p.threads)}</td>
-                        <td class="right">
-                          ${
-                            p.protected
-                              ? '<span class="muted">Anti-Lockout</span>'
-                              : `<div class="row" style="justify-content:flex-end">
-                                   <button type="button" class="btn btn-sm" data-proc-sig="TERM" data-pid="${esc(p.pid)}" data-pname="${esc(p.name)}">TERM</button>
-                                   <button type="button" class="btn btn-sm btn-danger" data-proc-sig="KILL" data-pid="${esc(p.pid)}" data-pname="${esc(p.name)}">KILL</button>
-                                 </div>`
-                          }
-                        </td>
-                      </tr>`).join('')
-                    : '<tr><td colspan="7" class="empty-state">Không có tiến trình phù hợp bộ lọc.</td></tr>'
-                }
-              </tbody>
+              <tbody id="sysops-tbody">${buildProcRows(filteredProcs)}</tbody>
             </table>
           </div>
         </section>
@@ -1204,7 +1311,7 @@ export async function renderSysops(container) {
         <section class="surface">
           <div class="surface-head">
             <h2 class="surface-title">Cổng mạng đang lắng nghe (ss -tulpnH)</h2>
-            <span class="meta-line">Tổng <strong class="mono">${filteredPorts.length}</strong> socket đang mở</span>
+            <span class="meta-line">Tổng <strong class="mono" id="sysops-count">${filteredPorts.length}</strong> socket đang mở</span>
           </div>
           <div class="table-wrap">
             <table class="data-table">
@@ -1218,21 +1325,7 @@ export async function renderSysops(container) {
                   <th>Trạng thái</th>
                 </tr>
               </thead>
-              <tbody>
-                ${
-                  filteredPorts.length
-                    ? filteredPorts.map((p) => `
-                      <tr>
-                        <td class="mono"><strong>${esc(String(p.protocol || '').toUpperCase())}</strong></td>
-                        <td class="mono">${esc(p.localAddr)}</td>
-                        <td class="mono"><strong>:${esc(p.port)}</strong></td>
-                        <td class="mono">${esc(p.process)}</td>
-                        <td class="mono">${esc(p.pid ?? '—')}</td>
-                        <td><span class="${statusClass(p.state === 'LISTEN' ? 'active' : 'running')}">${esc(p.state)}</span></td>
-                      </tr>`).join('')
-                    : '<tr><td colspan="6" class="empty-state">Không phát hiện cổng lắng nghe nào (hoặc thiếu lệnh ss).</td></tr>'
-                }
-              </tbody>
+              <tbody id="sysops-tbody">${buildPortRows(filteredPorts)}</tbody>
             </table>
           </div>
         </section>
@@ -1242,7 +1335,7 @@ export async function renderSysops(container) {
         <section class="surface">
           <div class="surface-head">
             <h2 class="surface-title">Dịch vụ Systemd trên máy chủ</h2>
-            <span class="meta-line">Hiển thị <strong class="mono">${filteredServices.length}</strong> dịch vụ · Anti-Lockout bảo vệ SSH &amp; FerrousPanel</span>
+            <span class="meta-line">Hiển thị <strong class="mono" id="sysops-count">${filteredServices.length}</strong> dịch vụ · Anti-Lockout bảo vệ SSH &amp; FerrousPanel</span>
           </div>
           <div class="table-wrap">
             <table class="data-table">
@@ -1254,26 +1347,7 @@ export async function renderSysops(container) {
                   <th class="right">Điều khiển</th>
                 </tr>
               </thead>
-              <tbody>
-                ${
-                  filteredServices.length
-                    ? filteredServices.map((s) => `
-                      <tr>
-                        <td class="mono"><strong>${esc(s.unit)}</strong> ${s.protected ? '<span class="muted">(Core)</span>' : ''}</td>
-                        <td><span class="${statusClass(s.activeState)}">${esc(s.activeState)}</span> <span class="muted mono">(${esc(s.subState)})</span></td>
-                        <td style="max-width:360px">${esc(s.description)}</td>
-                        <td class="right">
-                          <div class="row" style="justify-content:flex-end">
-                            ${s.activeState !== 'active' ? `<button type="button" class="btn btn-sm btn-primary" data-svc-act="start" data-unit="${esc(s.unit)}">Start</button>` : ''}
-                            <button type="button" class="btn btn-sm" data-svc-act="restart" data-unit="${esc(s.unit)}">Restart</button>
-                            ${!s.protected && s.activeState === 'active' ? `<button type="button" class="btn btn-sm btn-danger" data-svc-act="stop" data-unit="${esc(s.unit)}">Stop</button>` : ''}
-                            <button type="button" class="btn btn-sm" data-svc-logs="${esc(s.unit)}">Nhật ký</button>
-                          </div>
-                        </td>
-                      </tr>`).join('')
-                    : '<tr><td colspan="4" class="empty-state">Không tải được danh sách dịch vụ systemd.</td></tr>'
-                }
-              </tbody>
+              <tbody id="sysops-tbody">${buildServiceRows(filteredServices)}</tbody>
             </table>
           </div>
         </section>
@@ -1380,7 +1454,7 @@ export async function renderSysops(container) {
 
     document.getElementById('sysops-refresh-btn')?.addEventListener('click', (e) => withBusy(e.currentTarget, async () => {
       try {
-        data = await api('GET', '/api/sysops/overview');
+        data = await api('GET', '/api/sysops/overview', undefined, { noCache: true });
         draw();
       } catch (err) { toast(err.message, 'err'); }
     }));
@@ -1394,55 +1468,10 @@ export async function renderSysops(container) {
 
     document.getElementById('sysops-search')?.addEventListener('input', (e) => {
       search = e.target.value;
-      draw();
-      const el = document.getElementById('sysops-search');
-      if (el) { el.focus(); el.setSelectionRange(search.length, search.length); }
+      updateSysopsTbodyOnly();
     });
 
-    container.querySelectorAll('[data-proc-sig]').forEach((b) => {
-      b.addEventListener('click', () => {
-        const pid = Number(b.dataset.pid);
-        const sig = b.dataset.procSig;
-        const pname = b.dataset.pname || `PID ${pid}`;
-        confirmAction(
-          `Gửi SIG${sig} tới tiến trình`,
-          `Xác nhận gửi tín hiệu SIG${sig} tới tiến trình ${pname} (PID ${pid})?`,
-          () => withBusy(b, async () => {
-            try {
-              const res = await api('POST', `/api/sysops/processes/${pid}/signal`, { signal: sig });
-              toast(res.message || `Đã gửi SIG${sig} tới PID ${pid}.`);
-              data = await api('GET', '/api/sysops/overview');
-              draw();
-            } catch (err) { toast(err.message, 'err'); }
-          }),
-          sig === 'KILL',
-        );
-      });
-    });
-
-    container.querySelectorAll('[data-svc-act]').forEach((b) => {
-      b.addEventListener('click', () => {
-        const unit = b.dataset.unit;
-        const action = b.dataset.svcAct;
-        const execAction = () => withBusy(b, async () => {
-          try {
-            const res = await api('POST', `/api/sysops/services/${encodeURIComponent(unit)}/action`, { action });
-            toast(res.message || `Đã ${action} ${unit}.`);
-            data = await api('GET', '/api/sysops/overview');
-            draw();
-          } catch (err) { toast(err.message, 'err'); }
-        });
-        if (action === 'stop') {
-          confirmAction(`Dừng dịch vụ ${unit}`, `Xác nhận chạy systemctl stop ${unit}?`, execAction, true);
-        } else {
-          execAction();
-        }
-      });
-    });
-
-    container.querySelectorAll('[data-svc-logs]').forEach((b) => {
-      b.addEventListener('click', () => openServiceJournalModal(b.dataset.svcLogs));
-    });
+    bindSysopsRowEvents(document.getElementById('sysops-tbody'));
 
     document.getElementById('sysops-swap-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();

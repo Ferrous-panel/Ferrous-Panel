@@ -1,13 +1,34 @@
 // FerrousPanel Pure-Rust UI — Core Views (Overview, Websites, Files, SQL Databases)
 import {
-  api, esc, fmtBytes, fmtTime, fmtUptime, statusClass,
-  toast, openModal, closeModal, confirmAction, openJobDrawer, navigate, state,
+  api, esc, fmtBytes, fmtTime, fmtUptime, statusClass, badgeClass,
+  toast, openModal, closeModal, confirmAction, openActionMenu, openJobDrawer, navigate, state,
   capBannerHtml, capDisabledAttr, withBusy, isActiveRender, clearRefreshTimer, t,
 } from './app.js';
 
+function normalizeDomainInput(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .split('/')[0]
+    .split('?')[0]
+    .split('#')[0]
+    .trim()
+    .replace(/\.+$/, '')
+    .toLowerCase();
+}
+
+function isStaticOrPhpFramework(fw) {
+  const s = String(fw || '').toLowerCase();
+  return s.includes('static') || s.includes('vite') || s.includes('php');
+}
+
+function isReverseProxyFramework(fw) {
+  return String(fw || '').toLowerCase().includes('reverse proxy');
+}
+
 function sparklineSvg(values, color = 'var(--accent)') {
   if (!values || values.length < 2) {
-    return '<div class="empty-state" style="padding:18px 0">Đang thu thập mẫu telemetry…</div>';
+    return `<div class="empty-state" style="padding:18px 0">${esc(t('Đang thu thập mẫu telemetry…', 'Collecting live telemetry samples…'))}</div>`;
   }
   const w = 420;
   const h = 76;
@@ -33,7 +54,6 @@ export async function renderOverview(container, renderSeq = state.renderSeq) {
     api('GET', '/api/jobs?limit=8').catch(() => []),
   ]);
 
-  // Abort render immediately if user has already navigated away from Home
   if (!isActiveRender(renderSeq, 'overview')) return;
 
   const cpuPct = Number(tel.cpuUsagePercent || 0);
@@ -88,7 +108,7 @@ export async function renderOverview(container, renderSeq = state.renderSeq) {
         <div class="kpi-sub mono">${Number(tel.diskUsedGb || 0).toFixed(1)} / ${Number(tel.diskTotalGb || 0).toFixed(1)} GB</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">Website & Database</div>
+        <div class="kpi-label">Website &amp; Database</div>
         <div class="kpi-val">${Array.isArray(apps) ? apps.length : 0} / ${Array.isArray(dbs) ? dbs.length : 0}</div>
         <div class="kpi-sub">Web Engine: <strong class="mono">${esc(activeEngine)}</strong> · Mode: <span class="mono">${esc(state.capabilities?.mode || 'production')}</span></div>
       </div>
@@ -97,7 +117,7 @@ export async function renderOverview(container, renderSeq = state.renderSeq) {
     <div class="grid-2">
       <section class="surface">
         <div class="surface-head">
-          <h2 class="surface-title">Biểu đồ tải CPU & RAM trực tiếp</h2>
+          <h2 class="surface-title">Biểu đồ tải CPU &amp; RAM trực tiếp</h2>
           <span class="meta-line"><span>CPU ${cpuPct.toFixed(1)}%</span><span>·</span><span>RAM ${memPct.toFixed(1)}%</span></span>
         </div>
         <div>
@@ -110,15 +130,15 @@ export async function renderOverview(container, renderSeq = state.renderSeq) {
 
       <section class="surface">
         <div class="surface-head">
-          <h2 class="surface-title">Web Server & Tác vụ nền gần nhất</h2>
+          <h2 class="surface-title">Web Server &amp; Tác vụ nền gần nhất</h2>
           <button type="button" class="btn btn-sm" id="ov-goto-ws">Cấu hình Engine</button>
         </div>
         <div class="meta-line" style="margin-bottom:12px">
           <span>Engine đang chạy: <strong class="mono">${esc(activeEngine)}</strong></span>
           <span>·</span>
-          <span>Nginx: <span class="${statusClass(ws?.nginx?.active ? 'active' : 'stopped')}">${ws?.nginx?.active ? 'Active' : 'Inactive'}</span></span>
+          <span>Nginx: <span class="${badgeClass(ws?.nginx?.active ? 'active' : 'stopped')}">${ws?.nginx?.active ? 'Active' : 'Inactive'}</span></span>
           <span>·</span>
-          <span>FerrousX: <span class="${statusClass(ws?.ferrousx?.active ? 'active' : 'stopped')}">${ws?.ferrousx?.active ? 'Active' : 'Inactive'}</span></span>
+          <span>FerrousX: <span class="${badgeClass(ws?.ferrousx?.active ? 'active' : 'stopped')}">${ws?.ferrousx?.active ? 'Active' : 'Inactive'}</span></span>
         </div>
         <div class="table-wrap">
           <table class="data-table">
@@ -131,7 +151,7 @@ export async function renderOverview(container, renderSeq = state.renderSeq) {
                   ? jobs.slice(0, 5).map((j) => `
                     <tr>
                       <td>${esc(j.title)}</td>
-                      <td><span class="${statusClass(j.status)}">${esc(j.status)}</span> · <span class="mono">${esc(j.progress)}%</span></td>
+                      <td><span class="${badgeClass(j.status)}">${esc(j.status)}</span> <span class="mono muted" style="margin-left:4px">${esc(j.progress)}%</span></td>
                       <td class="right"><button type="button" class="btn btn-sm" data-view-job="${esc(j.id)}">Xem log</button></td>
                     </tr>`).join('')
                   : '<tr><td colspan="3" class="empty-state">Chưa có tác vụ nền nào được chạy.</td></tr>'
@@ -158,7 +178,7 @@ export async function renderOverview(container, renderSeq = state.renderSeq) {
                 ? caps.map((c) => `
                   <tr>
                     <td><strong>${esc(c.label || c.name || c.id)}</strong></td>
-                    <td><span class="${statusClass(c.status)}">${esc(String(c.status || '').toUpperCase())}</span></td>
+                    <td><span class="${badgeClass(c.status)}">${esc(String(c.status || '').toUpperCase())}</span></td>
                     <td>${esc(c.reason || '—')}</td>
                     <td class="mono">${esc(c.fixHint || '—')}</td>
                   </tr>`).join('')
@@ -180,9 +200,12 @@ export async function renderOverview(container, renderSeq = state.renderSeq) {
   clearRefreshTimer();
   state.refreshTimer = setTimeout(async () => {
     if (!isActiveRender(renderSeq, 'overview')) return;
-    const modalOpen = Boolean(document.getElementById('modal-root')?.innerHTML);
-    if (modalOpen) {
-      // Re-arm timer without clobbering modal
+    const overlayOpen = Boolean(
+      document.getElementById('modal-root')?.innerHTML ||
+      document.getElementById('confirm-root')?.innerHTML ||
+      document.getElementById('popover-root')?.innerHTML,
+    );
+    if (overlayOpen) {
       if (isActiveRender(renderSeq, 'overview')) {
         state.refreshTimer = setTimeout(() => {
           if (isActiveRender(renderSeq, 'overview')) renderOverview(container, renderSeq).catch(() => {});
@@ -197,7 +220,6 @@ export async function renderOverview(container, renderSeq = state.renderSeq) {
         window.scrollTo(0, y);
       }
     } catch (_) {
-      // silent background poll; re-arm only if still on overview
       if (isActiveRender(renderSeq, 'overview')) {
         state.refreshTimer = setTimeout(() => {
           if (isActiveRender(renderSeq, 'overview')) renderOverview(container, renderSeq).catch(() => {});
@@ -210,20 +232,107 @@ export async function renderOverview(container, renderSeq = state.renderSeq) {
 // ============================================================================
 // 2. WEBSITES & APPS + 1-CLICK TEMPLATES + SITE SETTINGS
 // ============================================================================
-const RUNTIMES = [
-  'Static HTML / SPA',
-  'Vite + React 19 / Vue 3 SPA',
-  'Next.js 15 (React SSR)',
-  'Nuxt 3 (Vue 3 SSR)',
-  'SvelteKit 2 (Svelte 5)',
-  'Astro 5 (Hybrid / Static)',
-  'Bun / ElysiaJS (TypeScript)',
-  'Actix-Web (Rust)',
-  'Axum (Rust)',
-  'PHP 8.3-FPM',
-  'Python / FastAPI',
-  'Go / Fiber',
+const RUNTIME_GROUPS = [
+  {
+    labelVi: 'Tĩnh, SPA & PHP-FPM',
+    labelEn: 'Static, SPA & PHP-FPM',
+    items: [
+      'Static HTML / SPA',
+      'Vite + React 19 / Vue 3 SPA',
+      'PHP 8.3-FPM',
+    ],
+  },
+  {
+    labelVi: 'SSR & JS/TS Runtime (Bun · Zero-Node)',
+    labelEn: 'SSR & JS/TS Runtimes (Bun · Zero-Node)',
+    items: [
+      'Next.js 15 (React SSR)',
+      'Nuxt 3 (Vue 3 SSR)',
+      'SvelteKit 2 (Svelte 5)',
+      'Astro 5 (Hybrid / Static)',
+      'Bun / ElysiaJS (TypeScript)',
+    ],
+  },
+  {
+    labelVi: 'Backend & Native Daemons',
+    labelEn: 'Backend & Native Daemons',
+    items: [
+      'Axum (Rust)',
+      'Actix-Web (Rust)',
+      'Python / FastAPI',
+      'Go / Fiber',
+    ],
+  },
+  {
+    labelVi: 'Reverse Proxy / Docker / Upstream',
+    labelEn: 'Reverse Proxy / Docker / Upstream',
+    items: [
+      'Reverse Proxy (Upstream Port)',
+    ],
+  },
 ];
+
+function openDeleteWebsiteModal(app, container) {
+  const hasLinkedDb = Boolean(app.linkedDbName);
+  openModal(
+    t(`Xóa Website: ${app.domain}`, `Delete Website: ${app.domain}`),
+    `
+      <p class="page-desc" style="margin-bottom:14px;color:var(--text-secondary)">
+        ${t(
+          `Xác nhận gỡ cấu hình VirtualHost${app.systemdUnit ? `, dừng dịch vụ <code class="mono">${esc(app.systemdUnit)}</code>` : ''} và xóa bản ghi website <strong>${esc(app.domain)}</strong> khỏi Panel.`,
+          `Remove the VirtualHost configuration${app.systemdUnit ? `, stop service <code class="mono">${esc(app.systemdUnit)}</code>,` : ''} and delete <strong>${esc(app.domain)}</strong> from FerrousPanel.`,
+        )}
+      </p>
+      <div class="surface-subtle" style="display:flex;flex-direction:column;gap:10px;margin-bottom:16px">
+        <label class="checkbox-row">
+          <input type="checkbox" id="del-app-files-chk" />
+          <span>${t('Xóa vĩnh viễn toàn bộ mã nguồn trên đĩa', 'Permanently delete all website files on disk')} (<code class="mono">${esc(app.workingDir || `/www/wwwroot/${app.domain}`)}</code>)</span>
+        </label>
+        ${
+          hasLinkedDb
+            ? `<label class="checkbox-row">
+                <input type="checkbox" id="del-app-db-chk" />
+                <span>${t('Xóa luôn cơ sở dữ liệu đi kèm', 'Also DROP linked SQL database')} (<code class="mono">${esc(app.linkedDbName)}</code>)</span>
+              </label>`
+            : ''
+        }
+      </div>
+      <div class="row" style="justify-content:flex-end;gap:8px">
+        <button type="button" class="btn" id="del-app-cancel">${esc(t('Hủy', 'Cancel'))}</button>
+        <button type="button" class="btn btn-danger" id="del-app-confirm">${esc(t('Xóa Website', 'Delete Website'))}</button>
+      </div>
+    `,
+    {
+      small: true,
+      onMount(body) {
+        body.querySelector('#del-app-cancel')?.addEventListener('click', () => closeModal({ force: true }));
+        const confirmBtn = body.querySelector('#del-app-confirm');
+        confirmBtn?.addEventListener('click', () =>
+          withBusy(confirmBtn, async () => {
+            const delFiles = Boolean(body.querySelector('#del-app-files-chk')?.checked);
+            const delDb = Boolean(body.querySelector('#del-app-db-chk')?.checked);
+            try {
+              await api(
+                'DELETE',
+                `/api/apps/${encodeURIComponent(app.id)}?deleteFiles=${delFiles}&deleteDb=${delDb}`,
+              );
+              closeModal({ force: true });
+              toast(
+                t(
+                  `Đã xóa website ${app.domain}${delFiles ? ' cùng mã nguồn' : ''}${delDb ? ' và CSDL' : ''}.`,
+                  `Deleted website ${app.domain}${delFiles ? ' with files' : ''}${delDb ? ' and database' : ''}.`,
+                ),
+              );
+              await renderApps(container);
+            } catch (err) {
+              toast(err.message, 'err');
+            }
+          }),
+        );
+      },
+    },
+  );
+}
 
 export async function renderApps(container, renderSeq = state.renderSeq) {
   const [apps, templates, allDbs] = await Promise.all([
@@ -233,6 +342,8 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
   ]);
   if (!isActiveRender(renderSeq, 'apps')) return;
 
+  const appList = Array.isArray(apps) ? apps : [];
+  const tplList = Array.isArray(templates) ? templates : [];
   let searchTerm = '';
   let activeTab = 'sites';
   const ssoTok = state.token ? encodeURIComponent(state.token) : '';
@@ -266,27 +377,245 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
     };
   }
 
-  function draw() {
-    const filtered = (Array.isArray(apps) ? apps : []).filter((a) => {
-      if (!searchTerm) return true;
-      const q = searchTerm.toLowerCase();
-      return String(a.domain || '').toLowerCase().includes(q)
-        || String(a.name || '').toLowerCase().includes(q)
-        || String(a.framework || '').toLowerCase().includes(q);
+  function getFilteredApps() {
+    const q = searchTerm.trim().toLowerCase();
+    if (!q) return appList;
+    return appList.filter(
+      (a) =>
+        String(a.domain || '').toLowerCase().includes(q) ||
+        String(a.name || '').toLowerCase().includes(q) ||
+        String(a.framework || '').toLowerCase().includes(q) ||
+        (Array.isArray(a.aliases) && a.aliases.some((al) => String(al).toLowerCase().includes(q))),
+    );
+  }
+
+  function buildRowsHtml(filtered) {
+    if (!filtered.length) {
+      return `<tr><td colspan="5" class="empty-state">${esc(
+        searchTerm.trim()
+          ? t('Không tìm thấy website nào khớp từ khóa.', 'No websites match your search filter.')
+          : t('Chưa có website nào. Nhấn "Thêm Website mới" để triển khai.', 'No websites yet. Click "Add New Website" to deploy.'),
+      )}</td></tr>`;
+    }
+    return filtered
+      .map((a) => {
+        const dbTool = resolveAppDbTool(a);
+        const siteUrl = `${a.sslEnabled ? 'https' : 'http'}://${a.domain}`;
+        const showPort = !isStaticOrPhpFramework(a.framework) && Number(a.internalPort) > 0;
+        const aliasCount = Array.isArray(a.aliases) ? a.aliases.length : 0;
+        const sslBadgeCls = a.sslEnabled ? 'badge badge-ok' : 'badge badge-muted';
+        const sslBadgeLabel = a.sslEnabled
+          ? (a.forceHttps ? 'HTTPS · 301' : 'HTTPS')
+          : 'HTTP';
+        return `
+          <tr>
+            <td>
+              <div class="row" style="gap:7px;flex-wrap:wrap">
+                <a href="${esc(siteUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--text);font-weight:700;text-decoration:none">${esc(a.domain)} ↗</a>
+                ${aliasCount > 0 ? `<span class="badge badge-muted" title="${esc(a.aliases.join(', '))}">+${aliasCount} alias</span>` : ''}
+              </div>
+              <div class="meta-line" style="margin-top:2px">
+                <span>${esc(a.name)}</span>
+                <span>·</span>
+                <span class="mono">${esc(a.workingDir || '')}</span>
+                ${dbTool ? `<span>·</span><a href="${esc(dbTool.href)}" target="_blank" rel="noopener noreferrer" class="mono" style="color:var(--accent)">DB: ${esc(a.linkedDbName)} (${esc(dbTool.label)})</a>` : ''}
+              </div>
+            </td>
+            <td>
+              <div style="font-weight:500">${esc(a.framework)}</div>
+              <div class="meta-line" style="margin-top:3px">
+                <span class="mono">${esc(a.webServerEngine || 'nginx')}</span>
+                <span>·</span>
+                <span class="${sslBadgeCls}">${esc(sslBadgeLabel)}</span>
+                ${a.rateLimitRps ? `<span>·</span><span class="mono">${esc(a.rateLimitRps)} rps</span>` : ''}
+              </div>
+            </td>
+            <td>
+              <span class="${badgeClass(a.status)}">${esc(a.status)}</span>
+              ${a.pid ? `<div class="meta-line mono" style="margin-top:3px">PID ${esc(a.pid)}</div>` : ''}
+            </td>
+            <td class="mono">${showPort ? `127.0.0.1:${esc(a.internalPort)}` : '<span class="muted">—</span>'}</td>
+            <td class="right">
+              <div class="row" style="justify-content:flex-end;gap:5px;flex-wrap:nowrap">
+                <button type="button" class="btn btn-sm" data-app-files="${esc(a.id)}">${esc(t('Tệp', 'Files'))}</button>
+                ${dbTool ? `<a class="btn btn-sm" href="${esc(dbTool.href)}" target="_blank" rel="noopener noreferrer">${esc(dbTool.label)}</a>` : ''}
+                <button type="button" class="btn btn-sm ${a.sslEnabled ? '' : 'btn-primary'}" data-app-ssl="${esc(a.id)}">SSL</button>
+                <button type="button" class="btn btn-sm" data-app-settings="${esc(a.id)}">${esc(t('Cài đặt', 'Settings'))}</button>
+                <button type="button" class="icon-btn mono" data-app-more="${esc(a.id)}" title="${esc(t('Thêm thao tác', 'More actions'))}" aria-label="${esc(t('Thêm thao tác', 'More actions'))}">⋯</button>
+              </div>
+            </td>
+          </tr>`;
+      })
+      .join('');
+  }
+
+  function runServiceAction(appItem, action) {
+    return (async () => {
+      try {
+        await api('POST', `/api/apps/${encodeURIComponent(appItem.id)}/action`, { action });
+        toast(
+          t(
+            `Đã thực hiện ${action} dịch vụ cho ${appItem.domain}.`,
+            `Completed service ${action} for ${appItem.domain}.`,
+          ),
+        );
+        await renderApps(container);
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    })();
+  }
+
+  function runBackgroundJob(appItem, jobKind) {
+    return (async () => {
+      try {
+        const job = await api('POST', `/api/jobs/apps/${encodeURIComponent(appItem.id)}/${jobKind}`, {});
+        toast(t(`Đã xếp hàng tác vụ: ${job.title}`, `Queued background job: ${job.title}`));
+        openJobDrawer(job.id);
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    })();
+  }
+
+  function runHttpProbe(appItem) {
+    return (async () => {
+      try {
+        const res = await api('POST', `/api/apps/${encodeURIComponent(appItem.id)}/test-http`, {});
+        toast(`HTTP ${res.statusCode || 200} · ${res.latencyMs || 0} ms · ${res.protocol || 'HTTP/1.1'}`);
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    })();
+  }
+
+  function bindTableRowEvents(tbodyEl) {
+    if (!tbodyEl) return;
+
+    tbodyEl.querySelectorAll('[data-app-files]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const targetId = btn.dataset.appFiles || '';
+        state.selectedFileAppId = targetId;
+        try { sessionStorage.setItem('fp_files_app_id', targetId); } catch (_) {}
+        navigate('files');
+      });
     });
+
+    tbodyEl.querySelectorAll('[data-app-ssl]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const appItem = appList.find((x) => x.id === btn.dataset.appSsl);
+        if (appItem) openSslManagerModal(appItem, container);
+      });
+    });
+
+    tbodyEl.querySelectorAll('[data-app-settings]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const appItem = appList.find((x) => x.id === btn.dataset.appSettings);
+        if (appItem) openSiteSettingsModal(appItem, container);
+      });
+    });
+
+    tbodyEl.querySelectorAll('[data-app-more]').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const appItem = appList.find((x) => x.id === btn.dataset.appMore);
+        if (!appItem) return;
+        const siteUrl = `${appItem.sslEnabled ? 'https' : 'http'}://${appItem.domain}`;
+        const hasDaemon = Boolean(appItem.systemdUnit);
+        const isStopped = String(appItem.status || '').toLowerCase() === 'stopped';
+        const menuItems = [
+          {
+            label: t('Mở Website trong tab mới ↗', 'Open Website in new tab ↗'),
+            onClick: () => window.open(siteUrl, '_blank', 'noopener,noreferrer'),
+          },
+          {
+            label: t('Cấu hình Vhost & Nhật ký', 'Vhost Config & Logs'),
+            onClick: () => openVhostLogsModal(appItem, container),
+          },
+          {
+            label: t('Kiểm tra phản hồi HTTP', 'Probe HTTP Response'),
+            onClick: () => runHttpProbe(appItem),
+          },
+        ];
+
+        if (hasDaemon) {
+          menuItems.push({ sep: true });
+          if (isStopped) {
+            menuItems.push({
+              label: t('Khởi động dịch vụ (Start)', 'Start Service'),
+              hint: 'systemd',
+              onClick: () => runServiceAction(appItem, 'start'),
+            });
+          } else {
+            menuItems.push(
+              {
+                label: t('Khởi động lại (Restart)', 'Restart Service'),
+                hint: 'systemd',
+                onClick: () => runServiceAction(appItem, 'restart'),
+              },
+              {
+                label: t('Tạm dừng dịch vụ (Stop)', 'Stop Service'),
+                onClick: () => runServiceAction(appItem, 'stop'),
+              },
+            );
+          }
+        }
+
+        if (!isReverseProxyFramework(appItem.framework)) {
+          menuItems.push({ sep: true });
+          menuItems.push({
+            label: t('Build lại ứng dụng (Rebuild)', 'Rebuild Application'),
+            onClick: () => runBackgroundJob(appItem, 'rebuild'),
+          });
+          if (appItem.gitRepoUrl) {
+            menuItems.push({
+              label: 'Git Pull & Deploy',
+              hint: appItem.gitBranch || 'main',
+              onClick: () => runBackgroundJob(appItem, 'git-deploy'),
+            });
+          }
+        }
+
+        menuItems.push(
+          { sep: true },
+          {
+            label: t('Xóa Website…', 'Delete Website…'),
+            danger: true,
+            onClick: () => openDeleteWebsiteModal(appItem, container),
+          },
+        );
+
+        openActionMenu(btn, menuItems);
+      });
+    });
+  }
+
+  function updateAppsTableOnly() {
+    const filtered = getFilteredApps();
+    const tbody = document.getElementById('apps-tbody');
+    const countEl = document.getElementById('apps-total-count');
+    if (countEl) countEl.textContent = String(filtered.length);
+    if (tbody) {
+      tbody.innerHTML = buildRowsHtml(filtered);
+      bindTableRowEvents(tbody);
+    }
+  }
+
+  function draw() {
+    const filtered = getFilteredApps();
 
     container.innerHTML = `
       <div class="page-head">
         <div>
           <h1 class="page-title">${esc(t('Website & Ứng dụng', 'Websites & Apps'))}</h1>
-          <p class="page-desc">${esc(t('Quản lý triển khai website Rust, PHP, Python, Go, Bun/JS/CSS, đồng bộ SQL (Myphpadmin / pgAdmin / FPSql) và chứng chỉ SSL tự động trên cổng 80/443.', 'Manage Rust, PHP, Python, Go, and Zero-Node.js Bun/JS/CSS websites, SQL studio links (Myphpadmin / pgAdmin / FPSql), and automated SSL on ports 80/443.'))}</p>
+          <p class="page-desc">${esc(t('Quản lý triển khai website Rust, PHP, Python, Go, Bun/JS/CSS, Reverse Proxy, đồng bộ SQL (Myphpadmin / pgAdmin / FPSql) và chứng chỉ SSL tự động trên cổng 80/443.', 'Manage Rust, PHP, Python, Go, Zero-Node.js Bun/JS/CSS, and Reverse Proxy websites, SQL studio links (Myphpadmin / pgAdmin / FPSql), and automated SSL on ports 80/443.'))}</p>
         </div>
         <div class="row">
           <div class="tabs">
-            <button type="button" class="tab-btn ${activeTab === 'sites' ? 'active' : ''}" id="tab-sites">${esc(t('Danh sách', 'Websites'))} (${apps.length})</button>
-            <button type="button" class="tab-btn ${activeTab === 'oneclick' ? 'active' : ''}" id="tab-oneclick">${esc(t('Triển khai 1-Click', '1-Click Deploy'))} (${templates.length})</button>
+            <button type="button" class="tab-btn ${activeTab === 'sites' ? 'active' : ''}" id="tab-sites">${esc(t('Danh sách', 'Websites'))} (${appList.length})</button>
+            <button type="button" class="tab-btn ${activeTab === 'oneclick' ? 'active' : ''}" id="tab-oneclick">${esc(t('Triển khai 1-Click', '1-Click Deploy'))} (${tplList.length})</button>
           </div>
-          <button type="button" class="btn btn-primary" id="btn-deploy-app">${esc(t('Thêm Website mới', 'Add New Website'))}</button>
+          <button type="button" class="btn btn-primary" id="btn-deploy-app">+ ${esc(t('Thêm Website mới', 'Add New Website'))}</button>
         </div>
       </div>
 
@@ -295,8 +624,8 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
       ${activeTab === 'sites' ? `
         <section class="surface">
           <div class="surface-head">
-            <input class="input" id="apps-search" style="max-width:340px" placeholder="${esc(t('Tìm theo tên miền, ứng dụng hoặc framework…', 'Search domain, app name, or framework…'))}" value="${esc(searchTerm)}" />
-            <span class="meta-line"><span>${esc(t('Tổng:', 'Total:'))} <strong class="mono">${filtered.length}</strong> website</span></span>
+            <input type="search" class="input" id="apps-search" style="max-width:340px" placeholder="${esc(t('Tìm theo tên miền, alias, ứng dụng hoặc framework…', 'Search domain, alias, app name, or framework…'))}" value="${esc(searchTerm)}" />
+            <span class="meta-line"><span>${esc(t('Hiển thị:', 'Showing:'))} <strong class="mono" id="apps-total-count">${filtered.length}</strong> / ${appList.length} website</span></span>
           </div>
           <div class="table-wrap">
             <table class="data-table">
@@ -305,58 +634,12 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
                   <th>${esc(t('Tên miền / Ứng dụng', 'Domain / Application'))}</th>
                   <th>Framework &amp; Engine</th>
                   <th>${esc(t('Trạng thái', 'Status'))}</th>
-                  <th>${esc(t('Cổng nội bộ', 'Internal Port'))}</th>
+                  <th>${esc(t('Upstream nội bộ', 'Upstream'))}</th>
                   <th class="right">${esc(t('Thao tác', 'Actions'))}</th>
                 </tr>
               </thead>
-              <tbody>
-                ${
-                  filtered.length
-                    ? filtered.map((a) => {
-                      const dbTool = resolveAppDbTool(a);
-                      return `
-                      <tr>
-                        <td>
-                          <div>
-                            <a href="${a.sslEnabled ? 'https' : 'http'}://${esc(a.domain)}" target="_blank" rel="noopener noreferrer" style="color:var(--text);text-decoration:underline;text-underline-offset:3px"><strong>${esc(a.domain)}</strong></a>
-                          </div>
-                          <div class="meta-line">
-                            <span>${esc(a.name)}</span>
-                            <span>·</span>
-                            <span class="mono">${esc(a.workingDir || '')}</span>
-                            ${dbTool ? `<span>·</span><a href="${esc(dbTool.href)}" target="_blank" rel="noopener noreferrer" class="mono" style="color:var(--accent)">DB: ${esc(a.linkedDbName)} (${esc(dbTool.label)})</a>` : ''}
-                          </div>
-                        </td>
-                        <td>
-                          <div>${esc(a.framework)}</div>
-                          <div class="meta-line">
-                            <span>${esc(a.webServerEngine || 'nginx')}</span>
-                            <span>·</span>
-                            <span class="${a.sslEnabled ? 'status-ok' : 'muted'}">${a.sslEnabled ? (a.forceHttps ? 'HTTPS (301)' : t('HTTPS: Bật', 'HTTPS: On')) : t('HTTP (chưa có SSL)', 'HTTP (No SSL)')}</span>
-                            ${a.rateLimitRps ? `<span>·</span><span class="mono">${esc(a.rateLimitRps)} rps</span>` : ''}
-                          </div>
-                        </td>
-                        <td><span class="${statusClass(a.status)}">${esc(a.status)}</span></td>
-                        <td class="mono">${esc(a.internalPort || '—')}</td>
-                        <td class="right">
-                          <div class="row" style="justify-content:flex-end">
-                            <a class="btn btn-sm" href="${a.sslEnabled ? 'https' : 'http'}://${esc(a.domain)}" target="_blank" rel="noopener noreferrer">${esc(t('Mở Web', 'Open Site'))}</a>
-                            <button type="button" class="btn btn-sm" data-app-files="${esc(a.id)}">${esc(t('Tệp', 'Files'))}</button>
-                            ${dbTool ? `<a class="btn btn-sm" href="${esc(dbTool.href)}" target="_blank" rel="noopener noreferrer">${esc(dbTool.label)}</a>` : ''}
-                            <button type="button" class="btn btn-sm ${a.sslEnabled ? '' : 'btn-primary'}" data-app-ssl="${esc(a.id)}">SSL / HTTPS</button>
-                            <button type="button" class="btn btn-sm" data-app-vhost="${esc(a.id)}">Vhost &amp; Log</button>
-                            <button type="button" class="btn btn-sm" data-app-settings="${esc(a.id)}">${esc(t('Cài đặt Site', 'Site Settings'))}</button>
-                            <button type="button" class="btn btn-sm" data-app-act="restart" data-id="${esc(a.id)}">Restart</button>
-                            <button type="button" class="btn btn-sm" data-app-job="rebuild" data-id="${esc(a.id)}">Rebuild</button>
-                            ${a.gitRepoUrl ? `<button type="button" class="btn btn-sm" data-app-job="git-deploy" data-id="${esc(a.id)}">Git Pull</button>` : ''}
-                            <button type="button" class="btn btn-sm" data-app-probe="${esc(a.id)}">Test HTTP</button>
-                            <button type="button" class="btn btn-sm btn-danger" data-app-del="${esc(a.id)}" data-domain="${esc(a.domain)}">${esc(t('Xóa', 'Delete'))}</button>
-                          </div>
-                        </td>
-                      </tr>`;
-                    }).join('')
-                    : `<tr><td colspan="5" class="empty-state">${esc(t('Chưa có website nào. Nhấn "Thêm Website mới" để triển khai.', 'No websites yet. Click "Add New Website" to deploy.'))}</td></tr>`
-                }
+              <tbody id="apps-tbody">
+                ${buildRowsHtml(filtered)}
               </tbody>
             </table>
           </div>
@@ -364,20 +647,20 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
       ` : `
         <div class="grid-3">
           ${
-            templates.length
-              ? templates.map((t) => `
+            tplList.length
+              ? tplList.map((tpl) => `
                 <div class="surface">
                   <div class="surface-head">
-                    <h3 class="surface-title">${esc(t.name)}</h3>
-                    <span class="meta-line mono">${esc(t.version || '')}</span>
+                    <h3 class="surface-title">${esc(tpl.name)}</h3>
+                    <span class="badge badge-muted mono">${esc(tpl.version || tpl.category || 'App')}</span>
                   </div>
-                  <p class="page-desc" style="margin-bottom:12px">${esc(t.description || '')}</p>
+                  <p class="page-desc" style="margin-bottom:12px">${esc(tpl.description || '')}</p>
                   <div class="meta-line" style="margin-bottom:14px">
-                    <span>${esc(t.category || 'App')}</span>
+                    <span>${esc(tpl.category || 'App')}</span>
                     <span>·</span>
-                    <span>${esc(t.requiresDb && t.requiresDb !== 'None' ? `CSDL: ${t.requiresDb}` : (t.popularScore || t.framework || 'Static'))}</span>
+                    <span>${esc(tpl.requiresDb && tpl.requiresDb !== 'None' ? `CSDL: ${tpl.requiresDb}` : (tpl.popularScore || tpl.framework || 'Static'))}</span>
                   </div>
-                  <button type="button" class="btn btn-primary btn-sm" data-oc-deploy="${esc(t.id)}" data-oc-name="${esc(t.name)}" data-oc-db="${esc(t.requiresDb || 'None')}">Triển khai ngay</button>
+                  <button type="button" class="btn btn-primary btn-sm" data-oc-deploy="${esc(tpl.id)}" data-oc-name="${esc(tpl.name)}" data-oc-db="${esc(tpl.requiresDb || 'None')}">${esc(t('Triển khai ngay', 'Deploy Now'))}</button>
                 </div>`).join('')
               : '<div class="surface"><div class="empty-state">Không có mẫu 1-Click nào khả dụng.</div></div>'
           }
@@ -387,89 +670,13 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
 
     document.getElementById('tab-sites')?.addEventListener('click', () => { activeTab = 'sites'; draw(); });
     document.getElementById('tab-oneclick')?.addEventListener('click', () => { activeTab = 'oneclick'; draw(); });
-    document.getElementById('apps-search')?.addEventListener('input', (e) => { searchTerm = e.target.value; draw(); });
-    document.getElementById('btn-deploy-app')?.addEventListener('click', () => openDeployModal(container));
-
-    container.querySelectorAll('[data-app-files]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const targetId = btn.dataset.appFiles || '';
-        state.selectedFileAppId = targetId;
-        try { sessionStorage.setItem('fp_files_app_id', targetId); } catch (_) {}
-        navigate('files');
-      });
+    document.getElementById('apps-search')?.addEventListener('input', (e) => {
+      searchTerm = e.target.value;
+      updateAppsTableOnly();
     });
+    document.getElementById('btn-deploy-app')?.addEventListener('click', () => openDeployModal(container, appList));
 
-    container.querySelectorAll('[data-app-ssl]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const app = apps.find((x) => x.id === btn.dataset.appSsl);
-        if (app) openSslManagerModal(app, container);
-      });
-    });
-
-    container.querySelectorAll('[data-app-vhost]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const app = apps.find((x) => x.id === btn.dataset.appVhost);
-        if (app) openVhostLogsModal(app, container);
-      });
-    });
-
-    container.querySelectorAll('[data-app-settings]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const app = apps.find((x) => x.id === btn.dataset.appSettings);
-        if (app) openSiteSettingsModal(app, container);
-      });
-    });
-
-    container.querySelectorAll('[data-app-act]').forEach((btn) => {
-      btn.addEventListener('click', () => withBusy(btn, async () => {
-        try {
-          await api('POST', `/api/apps/${encodeURIComponent(btn.dataset.id)}/action`, { action: btn.dataset.appAct });
-          toast('Đã khởi động lại dịch vụ và xác nhận trạng thái active.');
-          await renderApps(container);
-        } catch (err) {
-          toast(err.message, 'err');
-        }
-      }));
-    });
-
-    container.querySelectorAll('[data-app-job]').forEach((btn) => {
-      btn.addEventListener('click', () => withBusy(btn, async () => {
-        try {
-          const job = await api('POST', `/api/jobs/apps/${encodeURIComponent(btn.dataset.id)}/${btn.dataset.appJob}`, {});
-          toast(`Đã xếp hàng tác vụ ${job.title}`);
-          openJobDrawer(job.id);
-        } catch (err) {
-          toast(err.message, 'err');
-        }
-      }));
-    });
-
-    container.querySelectorAll('[data-app-probe]').forEach((btn) => {
-      btn.addEventListener('click', () => withBusy(btn, async () => {
-        try {
-          const res = await api('POST', `/api/apps/${encodeURIComponent(btn.dataset.appProbe)}/test-http`, {});
-          toast(`HTTP ${res.statusCode || 200} · ${res.latencyMs || 0} ms · ${res.protocol || 'HTTP/1.1'}`);
-        } catch (err) {
-          toast(err.message, 'err');
-        }
-      }));
-    });
-
-    container.querySelectorAll('[data-app-del]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        confirmAction('Xóa Website', `Xác nhận xóa vĩnh viễn website ${btn.dataset.domain} cùng cấu hình vhost và unit systemd?`, async () => {
-          await withBusy(btn, async () => {
-            try {
-              await api('DELETE', `/api/apps/${encodeURIComponent(btn.dataset.appDel)}`);
-              toast(`Đã xóa ${btn.dataset.domain}`);
-              await renderApps(container);
-            } catch (err) {
-              toast(err.message, 'err');
-            }
-          });
-        });
-      });
-    });
+    bindTableRowEvents(document.getElementById('apps-tbody'));
 
     container.querySelectorAll('[data-oc-deploy]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -480,7 +687,7 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
             <div id="oc-form-err"></div>
             <div class="field">
               <label for="oc-domain">Tên miền triển khai</label>
-              <input class="input" id="oc-domain" name="domain" inputmode="url" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="blog.example.com" required />
+              <input class="input mono" id="oc-domain" name="domain" inputmode="url" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="blog.example.com" required />
             </div>
             <div class="field">
               <label for="oc-title">Tiêu đề trang</label>
@@ -537,6 +744,10 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
           </form>
         `, {
           onMount(body) {
+            const domInp = body.querySelector('#oc-domain');
+            domInp?.addEventListener('blur', () => {
+              domInp.value = normalizeDomainInput(domInp.value);
+            });
             body.querySelector('#oc-form')?.addEventListener('submit', async (e) => {
               e.preventDefault();
               const sub = body.querySelector('#oc-submit-btn');
@@ -548,7 +759,8 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
               }
               await withBusy(sub, async () => {
                 const fd = new FormData(e.target);
-                const domain = String(fd.get('domain') || '').trim();
+                const domain = normalizeDomainInput(fd.get('domain'));
+                if (domInp) domInp.value = domain;
                 const autoInstallDeps = fd.get('autoInstallDeps') === 'on';
                 const sourceUrl = String(fd.get('sourceUrl') || '').trim();
                 const adminUser = String(fd.get('adminUser') || '').trim();
@@ -572,7 +784,7 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
                     autoInstallDeps,
                     sourceUrl: sourceUrl || undefined,
                   }, { timeoutMs: 240000, keepAlive: true });
-                  closeModal();
+                  closeModal({ force: true });
                   toast(`Đã triển khai 1-Click ${btn.dataset.ocName} cho ${domain}.`);
                   await renderApps(container);
                   if (created?.setupSummary) {
@@ -886,6 +1098,7 @@ function openSslManagerModal(app, container) {
             if (ta) ta.value = String(reader.result || '');
           };
           reader.readAsText(f);
+          ev.target.value = '';
         });
         body.querySelector('#ssl-key-file')?.addEventListener('change', (ev) => {
           const f = ev.target.files?.[0];
@@ -896,6 +1109,7 @@ function openSslManagerModal(app, container) {
             if (ta) ta.value = String(reader.result || '');
           };
           reader.readAsText(f);
+          ev.target.value = '';
         });
 
         body.querySelector('#ssl-le-form')?.addEventListener('submit', async (e) => {
@@ -905,7 +1119,7 @@ function openSslManagerModal(app, container) {
             const fd = new FormData(e.target);
             const aliases = String(fd.get('aliases') || '')
               .split(',')
-              .map((s) => s.trim())
+              .map((s) => normalizeDomainInput(s))
               .filter(Boolean);
             try {
               info = await api('POST', `/api/apps/${encodeURIComponent(app.id)}/ssl/letsencrypt`, {
@@ -988,7 +1202,7 @@ function openSslManagerModal(app, container) {
         body.querySelector('#ssl-bg-renew')?.addEventListener('click', (e) => withBusy(e.currentTarget, async () => {
           try {
             const job = await api('POST', `/api/jobs/apps/${encodeURIComponent(app.id)}/renew-ssl`, {});
-            closeModal();
+            closeModal({ force: true });
             toast(`Đã xếp hàng tác vụ ${job.title}`);
             openJobDrawer(job.id);
           } catch (err) { showErr(err.message); }
@@ -1006,11 +1220,11 @@ function openSslManagerModal(app, container) {
         body.querySelector('#ssl-disable-del')?.addEventListener('click', () => {
           confirmAction('Tắt HTTPS & Xóa chứng chỉ', `Xác nhận tắt HTTPS và xóa tệp fullchain.pem / privkey.pem của ${app.domain}?`, async () => {
             try {
-              await api('DELETE', `/api/apps/${encodeURIComponent(app.id)}/ssl?deleteFiles=true`);
-              toast(`Đã tắt HTTPS và xóa chứng chỉ của ${app.domain}.`);
+              info = await api('DELETE', `/api/apps/${encodeURIComponent(app.id)}/ssl?deleteFiles=true`);
+              showOk(`Đã tắt HTTPS và xóa chứng chỉ của ${app.domain}.`);
+              paint();
               await renderApps(container);
-              openSslManagerModal(app, container);
-            } catch (err) { toast(err.message, 'err'); }
+            } catch (err) { showErr(err.message); }
           });
         });
       }
@@ -1023,21 +1237,27 @@ function openSslManagerModal(app, container) {
 function openVhostLogsModal(app, container) {
   let activeTab = 'vhost';
   let vhostData = null;
+  let savedVhostContent = '';
   let logKind = 'error';
   let logLines = 150;
   let logData = null;
+  let tabSeq = 0;
 
   openModal(`Vhost & Nhật ký: ${app.domain}`, '<div class="skel skel-lg" style="margin:12px 0"></div><div class="skel skel-row"></div>', {
     large: true,
     onMount(body) {
       async function loadVhost() {
-        vhostData = await api('GET', `/api/apps/${encodeURIComponent(app.id)}/vhost`);
+        vhostData = await api('GET', `/api/apps/${encodeURIComponent(app.id)}/vhost`, undefined, { noCache: true });
+        savedVhostContent = String(vhostData?.content || '');
+        body.dataset.dirty = '';
       }
 
       async function loadLogs() {
         logData = await api(
           'GET',
           `/api/apps/${encodeURIComponent(app.id)}/logs?kind=${encodeURIComponent(logKind)}&lines=${logLines}`,
+          undefined,
+          { noCache: true },
         );
       }
 
@@ -1064,7 +1284,8 @@ function openVhostLogsModal(app, container) {
               <span>·</span>
               <span>Tệp: <strong class="mono">${esc(vhostData?.configPath || '')}</strong></span>
               <span>·</span>
-              <span class="${vhostData?.exists ? 'status-ok' : 'status-warn'}">${vhostData?.exists ? 'Đang có trên đĩa' : 'Chưa ghi trên đĩa'}</span>
+              <span class="${vhostData?.exists ? 'badge badge-ok' : 'badge badge-warn'}">${vhostData?.exists ? 'Đang có trên đĩa' : 'Chưa ghi trên đĩa'}</span>
+              <span id="vh-dirty-badge" class="st-warn mono" style="display:none">● ${esc(t('Chưa lưu', 'Unsaved'))}</span>
             </div>
             <p class="page-desc" style="margin-bottom:10px">
               Khi lưu, hệ thống sẽ sao lưu snapshot tệp cũ, ghi atomic, chạy kiểm tra cú pháp thật (<span class="mono">nginx -t</span> / <span class="mono">ferrousx-bin --check-config</span>), tự động khôi phục nếu sai cú pháp và reload dịch vụ.
@@ -1111,19 +1332,40 @@ function openVhostLogsModal(app, container) {
           toast(msg, err ? 'err' : 'ok');
         };
 
+        const editorEl = body.querySelector('#vh-editor');
+        const dirtyBadge = body.querySelector('#vh-dirty-badge');
+        editorEl?.addEventListener('input', () => {
+          const dirty = editorEl.value !== savedVhostContent;
+          body.dataset.dirty = dirty ? '1' : '';
+          if (dirtyBadge) dirtyBadge.style.display = dirty ? 'inline' : 'none';
+        });
+
         body.querySelectorAll('[data-vh-tab]').forEach((b) => {
           b.addEventListener('click', async () => {
-            activeTab = b.dataset.vhTab;
+            const nextTab = b.dataset.vhTab;
+            if (nextTab === activeTab) return;
+            if (activeTab === 'vhost' && editorEl) {
+              vhostData = { ...(vhostData || {}), content: editorEl.value };
+            }
+            activeTab = nextTab;
+            const mySeq = ++tabSeq;
             if (activeTab === 'logs' && !logData) {
               paint();
               try {
                 await loadLogs();
-                paint();
+                if (mySeq === tabSeq && activeTab === 'logs') paint();
               } catch (err) {
-                showMsg(err.message || 'Không tải được nhật ký.', true);
+                if (mySeq === tabSeq) showMsg(err.message || 'Không tải được nhật ký.', true);
               }
             } else {
               paint();
+              if (activeTab === 'vhost') {
+                const ed = body.querySelector('#vh-editor');
+                const db = body.querySelector('#vh-dirty-badge');
+                const dirty = Boolean(ed && ed.value !== savedVhostContent);
+                body.dataset.dirty = dirty ? '1' : '';
+                if (db) db.style.display = dirty ? 'inline' : 'none';
+              }
             }
           });
         });
@@ -1143,6 +1385,9 @@ function openVhostLogsModal(app, container) {
           try {
             const res = await api('PUT', `/api/apps/${encodeURIComponent(app.id)}/vhost`, { content });
             vhostData = { ...(vhostData || {}), exists: true, content, configPath: res.configPath };
+            savedVhostContent = content;
+            body.dataset.dirty = '';
+            if (dirtyBadge) dirtyBadge.style.display = 'none';
             showMsg(`Đã kiểm tra cú pháp & reload ${res.engine} thành công (${res.configPath}).`);
             await renderApps(container);
           } catch (err) {
@@ -1152,30 +1397,33 @@ function openVhostLogsModal(app, container) {
 
         body.querySelector('#vh-log-kind')?.addEventListener('change', async (e) => {
           logKind = e.target.value;
+          const mySeq = ++tabSeq;
           try {
             await loadLogs();
-            paint();
+            if (mySeq === tabSeq && activeTab === 'logs') paint();
           } catch (err) {
-            showMsg(err.message, true);
+            if (mySeq === tabSeq) showMsg(err.message, true);
           }
         });
 
         body.querySelector('#vh-log-lines')?.addEventListener('change', async (e) => {
           logLines = Number(e.target.value || 150);
+          const mySeq = ++tabSeq;
           try {
             await loadLogs();
-            paint();
+            if (mySeq === tabSeq && activeTab === 'logs') paint();
           } catch (err) {
-            showMsg(err.message, true);
+            if (mySeq === tabSeq) showMsg(err.message, true);
           }
         });
 
         body.querySelector('#vh-log-refresh')?.addEventListener('click', (e) => withBusy(e.currentTarget, async () => {
+          const mySeq = ++tabSeq;
           try {
             await loadLogs();
-            paint();
+            if (mySeq === tabSeq && activeTab === 'logs') paint();
           } catch (err) {
-            showMsg(err.message, true);
+            if (mySeq === tabSeq) showMsg(err.message, true);
           }
         }));
 
@@ -1269,7 +1517,7 @@ function openSiteSettingsModal(app, container) {
         </div>
       </div>
       <div class="row" style="justify-content:flex-end;margin-top:14px">
-        <button type="submit" class="btn btn-primary" id="ss-submit-btn">Lưu & Áp dụng cấu hình</button>
+        <button type="submit" class="btn btn-primary" id="ss-submit-btn">Lưu &amp; Áp dụng cấu hình</button>
       </div>
     </form>
   `, {
@@ -1309,7 +1557,7 @@ function openSiteSettingsModal(app, container) {
 
           const hotlinkDomains = String(fd.get('hotlinkDomains') || '')
             .split(',')
-            .map((s) => s.trim())
+            .map((s) => normalizeDomainInput(s))
             .filter(Boolean);
 
           try {
@@ -1328,7 +1576,7 @@ function openSiteSettingsModal(app, container) {
               },
               directoryAuth,
             });
-            closeModal();
+            closeModal({ force: true });
             toast(`Đã cập nhật & kiểm chứng cấu hình vhost cho ${app.domain}.`);
             await renderApps(container);
           } catch (err) {
@@ -1340,92 +1588,231 @@ function openSiteSettingsModal(app, container) {
   });
 }
 
-function openDeployModal(container) {
-  openModal('Triển khai Website mới / Tự động Deploy bằng Link Git', `
+function suggestNextInternalPort(existingApps = []) {
+  const reserved = new Set([22, 25, 53, 80, 443, 888, 3306, 5050, 5432, 6379, 8443]);
+  const panelPort = Number(state.boot?.panelPort || 8443);
+  if (panelPort > 0) reserved.add(panelPort);
+  (Array.isArray(existingApps) ? existingApps : []).forEach((a) => {
+    const p = Number(a?.internalPort || 0);
+    if (p > 0) reserved.add(p);
+  });
+  for (let p = 3001; p <= 9999; p += 1) {
+    if (!reserved.has(p)) return p;
+  }
+  return 8081;
+}
+
+function openDeployModal(container, existingApps = []) {
+  const suggestedPort = suggestNextInternalPort(existingApps);
+  const runtimeOptionsHtml = RUNTIME_GROUPS.map(
+    (grp) => `<optgroup label="${esc(t(grp.labelVi, grp.labelEn))}">
+      ${grp.items.map((r) => `<option value="${esc(r)}">${esc(r)}</option>`).join('')}
+    </optgroup>`,
+  ).join('');
+
+  openModal(t('Triển khai Website mới / Tự động Deploy bằng Link Git', 'Deploy New Website / Git Auto-Deploy'), `
     <form id="deploy-app-form">
       <div id="deploy-app-err"></div>
       <div class="form-grid">
         <div class="field">
-          <label>Tên hiển thị</label>
-          <input class="input" name="name" placeholder="My Web App" required />
+          <label>${esc(t('Tên miền chính', 'Primary Domain'))}</label>
+          <input class="input mono" id="deploy-domain-input" name="domain" inputmode="url" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="app.example.com" required />
         </div>
         <div class="field">
-          <label>Tên miền chính</label>
-          <input class="input" name="domain" placeholder="app.example.com" required />
+          <label>${esc(t('Tên hiển thị', 'Display Name'))}</label>
+          <input class="input" id="deploy-name-input" name="name" placeholder="My Web App" required />
+        </div>
+        <div class="field">
+          <label>${esc(t('Tên miền phụ / Aliases (tùy chọn, phân cách dấu phẩy)', 'Domain Aliases (optional, comma-separated)'))}</label>
+          <input class="input mono" id="deploy-aliases-input" name="aliases" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="www.app.example.com" />
         </div>
         <div class="field">
           <label>Framework / Runtime</label>
-          <select class="select" name="framework">
-            ${RUNTIMES.map((r) => `<option value="${esc(r)}">${esc(r)}</option>`).join('')}
+          <select class="select" id="deploy-framework-select" name="framework">
+            ${runtimeOptionsHtml}
           </select>
         </div>
-        <div class="field">
-          <label>Cổng nội bộ (Reverse Proxy)</label>
-          <input class="input mono" name="internalPort" type="number" value="8080" min="1024" max="65535" />
+        <div class="field" id="deploy-port-field" style="display:none">
+          <label id="deploy-port-label">${esc(t('Cổng nội bộ (để 0 = tự cấp cổng trống)', 'Internal Port (0 = auto-assign free port)'))}</label>
+          <input class="input mono" id="deploy-port-input" name="internalPort" type="number" value="${esc(suggestedPort)}" min="0" max="65535" />
         </div>
-        <div class="field">
-          <label>Git Repository URL (tùy chọn — hỗ trợ HTTPS / SSH / link /tree/branch)</label>
+        <div class="field" id="deploy-exec-field" style="display:none">
+          <label>${esc(t('Lệnh khởi chạy (tùy chọn)', 'Start Command (optional)'))}</label>
+          <input class="input mono" id="deploy-exec-input" name="execCommand" placeholder="(để trống = tự nhận từ package.json)" />
+        </div>
+        <div class="field" id="deploy-git-field">
+          <label>${esc(t('Git Repository URL (tùy chọn — HTTPS / SSH / link /tree/branch)', 'Git Repository URL (optional — HTTPS / SSH / /tree/branch)'))}</label>
           <input class="input mono" name="gitRepoUrl" placeholder="https://github.com/org/repo.git" />
         </div>
-        <div class="field">
-          <label>Nhánh Git (Branch — để trống = tự nhận main/master)</label>
+        <div class="field" id="deploy-branch-field">
+          <label>${esc(t('Nhánh Git (Branch — để trống = tự nhận main/master)', 'Git Branch (blank = auto-detect main/master)'))}</label>
           <input class="input mono" name="gitBranch" placeholder="main" value="main" />
         </div>
-        <div class="field">
-          <label>Thư mục chạy con (Subdirectory — tùy chọn, ví dụ: public / dist)</label>
-          <input class="input mono" name="runSubDir" placeholder="(để trống = thư mục gốc)" />
-        </div>
-        <div class="field">
-          <label>Lệnh khởi chạy (tùy chọn)</label>
-          <input class="input mono" name="execCommand" placeholder="bun run start" />
+        <div class="field" id="deploy-subdir-field">
+          <label>${esc(t('Thư mục chạy con (Subdirectory — ví dụ: public / dist)', 'Subdirectory (optional — e.g. public / dist)'))}</label>
+          <input class="input mono" id="deploy-subdir-input" name="runSubDir" placeholder="(để trống = thư mục gốc)" />
         </div>
       </div>
-      <div class="surface-subtle" style="margin:10px 0;padding:10px 12px">
+
+      <div id="deploy-rp-hint" class="alert-info" style="display:none;margin-top:8px">
+        ${esc(t(
+          'Chế độ Reverse Proxy: Chuyển tiếp trực tiếp lưu lượng HTTP/HTTPS/WebSocket tới dịch vụ đã chạy sẵn trên 127.0.0.1:<port> (ví dụ Docker container, Gitea, n8n…) mà không tạo systemd unit mới.',
+          'Reverse Proxy mode: Forwards HTTP/HTTPS/WebSocket traffic directly to an existing upstream listening on 127.0.0.1:<port> (e.g. Docker container, Gitea, n8n) without creating a new systemd unit.',
+        ))}
+      </div>
+
+      <div class="surface-subtle" style="margin:12px 0;padding:12px 14px">
         <label class="checkbox-row" style="margin-bottom:8px">
           <input type="checkbox" name="createDatabase" id="deploy-create-db-chk" />
-          <span><strong>Tự động tạo Database đi kèm</strong> (MariaDB 11.4 / PostgreSQL 17 / SQLite 3)</span>
+          <span><strong>${esc(t('Tự động tạo Database đi kèm', 'Auto-create linked SQL Database'))}</strong> (MariaDB 11.4 / PostgreSQL 17 / SQLite 3 · ${esc(t('tự nạp biến môi trường DATABASE_URL', 'auto-injects DATABASE_URL env'))})</span>
         </label>
         <div class="form-grid" id="deploy-db-fields" style="display:none">
           <div class="field">
-            <label>Hệ quản trị SQL</label>
-            <select class="select" name="dbEngine">
+            <label>${esc(t('Hệ quản trị SQL', 'SQL Engine'))}</label>
+            <select class="select" name="dbEngine" id="deploy-db-engine">
               <option value="MariaDB 11.4">MariaDB 11.4</option>
               <option value="PostgreSQL 17">PostgreSQL 17</option>
               <option value="SQLite 3 (WAL · Pure Rust)">SQLite 3 (WAL · Pure Rust)</option>
             </select>
           </div>
           <div class="field">
-            <label>Tên Database (để trống = tự đặt theo tên miền)</label>
+            <label>${esc(t('Tên Database (để trống = tự đặt theo tên miền)', 'Database Name (blank = derive from domain)'))}</label>
             <input class="input mono" name="dbName" placeholder="app_prod_db" />
           </div>
-          <div class="field">
-            <label>Tài khoản DB (để trống = tự sinh)</label>
+          <div class="field" id="deploy-db-user-field">
+            <label>${esc(t('Tài khoản DB (để trống = tự sinh)', 'DB Username (blank = auto-generate)'))}</label>
             <input class="input mono" name="dbUser" placeholder="app_usr" />
           </div>
-          <div class="field">
-            <label>Mật khẩu DB (để trống = tự sinh bảo mật)</label>
-            <input class="input mono" name="dbPassword" type="password" placeholder="Tự động tạo mật khẩu mạnh" />
+          <div class="field" id="deploy-db-pass-field">
+            <label>${esc(t('Mật khẩu DB (để trống = tự sinh bảo mật)', 'DB Password (blank = auto-generate)'))}</label>
+            <input class="input mono" name="dbPassword" type="password" placeholder="${esc(t('Tự động tạo mật khẩu mạnh', 'Auto-generate strong password'))}" />
           </div>
         </div>
       </div>
+
       <div class="row" style="margin:8px 0 14px;flex-wrap:wrap;gap:14px">
-        <label class="checkbox-row"><input type="checkbox" name="sslEnabled" checked /><span>Tự động cấp SSL / HTTPS</span></label>
-        <label class="checkbox-row"><input type="checkbox" name="websocketEnabled" checked /><span>Hỗ trợ WebSocket</span></label>
+        <label class="checkbox-row"><input type="checkbox" name="sslEnabled" checked /><span>${esc(t('Tự động cấp SSL / HTTPS', 'Auto-Issue SSL / HTTPS'))}</span></label>
+        <label class="checkbox-row" id="deploy-ws-chk-wrap" style="display:none"><input type="checkbox" name="websocketEnabled" checked /><span>${esc(t('Hỗ trợ WebSocket', 'Enable WebSocket Proxy'))}</span></label>
         <label class="checkbox-row"><input type="checkbox" name="http3Quic" /><span>HTTP/3 QUIC</span></label>
       </div>
       <div id="deploy-progress-note" class="muted" style="font-size:12px;margin-bottom:10px;display:none"></div>
       <div class="row" style="justify-content:flex-end">
-        <button type="submit" class="btn btn-primary" id="deploy-submit-btn">Tạo &amp; Triển khai</button>
+        <button type="submit" class="btn btn-primary" id="deploy-submit-btn">${esc(t('Tạo & Triển khai', 'Create & Deploy'))}</button>
       </div>
     </form>
   `, {
     large: true,
     onMount(body) {
+      const domInp = body.querySelector('#deploy-domain-input');
+      const nameInp = body.querySelector('#deploy-name-input');
+      const fwSel = body.querySelector('#deploy-framework-select');
+      const portField = body.querySelector('#deploy-port-field');
+      const portLabel = body.querySelector('#deploy-port-label');
+      const portInp = body.querySelector('#deploy-port-input');
+      const execField = body.querySelector('#deploy-exec-field');
+      const execInp = body.querySelector('#deploy-exec-input');
+      const gitField = body.querySelector('#deploy-git-field');
+      const branchField = body.querySelector('#deploy-branch-field');
+      const subdirField = body.querySelector('#deploy-subdir-field');
+      const subdirInp = body.querySelector('#deploy-subdir-input');
+      const wsWrap = body.querySelector('#deploy-ws-chk-wrap');
+      const rpHint = body.querySelector('#deploy-rp-hint');
+
+      nameInp?.addEventListener('input', () => {
+        nameInp.dataset.touched = nameInp.value.trim() ? '1' : '';
+      });
+
+      domInp?.addEventListener('input', () => {
+        if (nameInp && !nameInp.dataset.touched) {
+          const clean = normalizeDomainInput(domInp.value);
+          if (clean) nameInp.value = clean;
+        }
+      });
+
+      domInp?.addEventListener('blur', () => {
+        const clean = normalizeDomainInput(domInp.value);
+        domInp.value = clean;
+        if (nameInp && !nameInp.dataset.touched && clean) {
+          nameInp.value = clean;
+        }
+      });
+
+      function syncRuntimeFields() {
+        const fw = String(fwSel?.value || 'Static HTML / SPA');
+        const lower = fw.toLowerCase();
+        const isStaticPhp = isStaticOrPhpFramework(fw);
+        const isRp = isReverseProxyFramework(fw);
+
+        if (isStaticPhp) {
+          if (portField) portField.style.display = 'none';
+          if (execField) execField.style.display = 'none';
+          if (wsWrap) wsWrap.style.display = 'none';
+          if (rpHint) rpHint.style.display = 'none';
+          if (gitField) gitField.style.display = '';
+          if (branchField) branchField.style.display = '';
+          if (subdirField) subdirField.style.display = '';
+          if (subdirInp) {
+            subdirInp.placeholder = lower.includes('php')
+              ? t('public (cho Laravel) hoặc để trống', 'public (for Laravel) or leave blank')
+              : (lower.includes('vite') ? t('dist (tự động nhận nếu để trống)', 'dist (auto-detected if blank)') : t('(để trống = thư mục gốc)', '(blank = root directory)'));
+          }
+        } else if (isRp) {
+          if (portField) portField.style.display = '';
+          if (portLabel) portLabel.textContent = t('Cổng đích Upstream (127.0.0.1:<port>)', 'Upstream Target Port (127.0.0.1:<port>)');
+          if (portInp && (!portInp.value || Number(portInp.value) === 0)) portInp.value = '3000';
+          if (execField) execField.style.display = 'none';
+          if (gitField) gitField.style.display = 'none';
+          if (branchField) branchField.style.display = 'none';
+          if (subdirField) subdirField.style.display = 'none';
+          if (wsWrap) wsWrap.style.display = '';
+          if (rpHint) rpHint.style.display = 'block';
+        } else {
+          if (portField) portField.style.display = '';
+          if (portLabel) portLabel.textContent = t('Cổng nội bộ (để 0 = tự cấp cổng trống)', 'Internal Port (0 = auto-assign free port)');
+          if (portInp && (!portInp.value || Number(portInp.value) === 0)) portInp.value = String(suggestedPort);
+          if (execField) execField.style.display = '';
+          if (gitField) gitField.style.display = '';
+          if (branchField) branchField.style.display = '';
+          if (subdirField) subdirField.style.display = '';
+          if (wsWrap) wsWrap.style.display = '';
+          if (rpHint) rpHint.style.display = 'none';
+          if (execInp) {
+            if (lower.includes('python')) {
+              execInp.placeholder = 'uvicorn main:app --host 127.0.0.1 --port $PORT';
+            } else if (lower.includes('go')) {
+              execInp.placeholder = './app (hoặc để trống = tự nhận binary Go)';
+            } else if (lower.includes('rust') || lower.includes('axum') || lower.includes('actix')) {
+              execInp.placeholder = './target/release/app (để trống = tự nhận)';
+            } else {
+              execInp.placeholder = t('(để trống = tự nhận từ package.json / Bun)', '(blank = auto-detect from package.json / Bun)');
+            }
+          }
+        }
+      }
+
+      fwSel?.addEventListener('change', syncRuntimeFields);
+      syncRuntimeFields();
+
       const dbChk = body.querySelector('#deploy-create-db-chk');
       const dbBox = body.querySelector('#deploy-db-fields');
+      const dbEngSel = body.querySelector('#deploy-db-engine');
+      const dbUserField = body.querySelector('#deploy-db-user-field');
+      const dbPassField = body.querySelector('#deploy-db-pass-field');
+
+      function syncDbEngineFields() {
+        const isSqlite = String(dbEngSel?.value || '').toLowerCase().includes('sqlite');
+        if (dbUserField) dbUserField.style.display = isSqlite ? 'none' : '';
+        if (dbPassField) dbPassField.style.display = isSqlite ? 'none' : '';
+      }
+
       dbChk?.addEventListener('change', () => {
         if (dbBox) dbBox.style.display = dbChk.checked ? 'grid' : 'none';
+        syncDbEngineFields();
       });
+      dbEngSel?.addEventListener('change', syncDbEngineFields);
+
+      setTimeout(() => domInp?.focus(), 20);
+
       body.querySelector('#deploy-app-form')?.addEventListener('submit', async (e) => {
         e.preventDefault();
         const sub = body.querySelector('#deploy-submit-btn');
@@ -1437,29 +1824,57 @@ function openDeployModal(container) {
         }
         await withBusy(sub, async () => {
           const fd = new FormData(e.target);
-          const gitRepoUrl = String(fd.get('gitRepoUrl') || '').trim();
+          const framework = String(fd.get('framework') || 'Static HTML / SPA');
+          const domain = normalizeDomainInput(fd.get('domain'));
+          if (domInp) domInp.value = domain;
+          const displayName = String(fd.get('name') || '').trim() || domain;
+          const aliases = String(fd.get('aliases') || '')
+            .split(',')
+            .map((s) => normalizeDomainInput(s))
+            .filter((s) => s && s !== domain);
+
+          const isStaticPhp = isStaticOrPhpFramework(framework);
+          const isRp = isReverseProxyFramework(framework);
+          const rawPort = Number(fd.get('internalPort') || 0);
+          if (isRp && (!rawPort || rawPort < 1 || rawPort > 65535)) {
+            const msg = t('Vui lòng nhập cổng đích Upstream hợp lệ (1–65535) cho Reverse Proxy.', 'Please enter a valid Upstream target port (1–65535) for Reverse Proxy.');
+            if (errBox) {
+              errBox.className = 'alert-err';
+              errBox.textContent = msg;
+            }
+            toast(msg, 'err');
+            return;
+          }
+
+          const gitRepoUrl = isRp ? '' : String(fd.get('gitRepoUrl') || '').trim();
           const createDatabase = fd.get('createDatabase') === 'on';
           if (progNote) {
             progNote.style.display = 'block';
             progNote.textContent = gitRepoUrl
-              ? 'Đang clone Git repository, tự động build tài nguyên (Bun/Tailwind/Composer/Cargo) và kích hoạt vhost...'
-              : 'Đang khởi tạo website, cấu hình vhost và dịch vụ...';
+              ? t(
+                  'Đang clone Git repository, tự động build tài nguyên (Bun/Tailwind/Composer/Cargo) và kích hoạt vhost...',
+                  'Cloning Git repository, building assets (Bun/Tailwind/Composer/Cargo), and activating vhost...',
+                )
+              : t(
+                  'Đang khởi tạo website, kiểm chứng cấu hình vhost và dịch vụ...',
+                  'Provisioning website, validating vhost config, and starting services...',
+                );
           }
           try {
             await api('POST', '/api/apps', {
-              name: String(fd.get('name') || '').trim(),
-              framework: String(fd.get('framework') || 'Static HTML / SPA'),
-              domain: String(fd.get('domain') || '').trim(),
-              aliases: [],
-              internalPort: Number(fd.get('internalPort') || 8080),
+              name: displayName,
+              framework,
+              domain,
+              aliases,
+              internalPort: isStaticPhp ? 0 : rawPort,
               workingDir: '',
-              runSubDir: String(fd.get('runSubDir') || '').trim(),
-              execCommand: String(fd.get('execCommand') || '').trim(),
+              runSubDir: isRp ? '' : String(fd.get('runSubDir') || '').trim(),
+              execCommand: (isStaticPhp || isRp) ? '' : String(fd.get('execCommand') || '').trim(),
               workers: 1,
               memoryLimitMb: 256,
               sslEnabled: fd.get('sslEnabled') === 'on',
               http3Quic: fd.get('http3Quic') === 'on',
-              websocketEnabled: fd.get('websocketEnabled') === 'on',
+              websocketEnabled: isStaticPhp ? false : fd.get('websocketEnabled') === 'on',
               rateLimitRps: 0,
               createDatabase,
               dbEngine: createDatabase ? String(fd.get('dbEngine') || 'MariaDB 11.4') : '',
@@ -1471,8 +1886,12 @@ function openDeployModal(container) {
               gitRepoUrl,
               gitBranch: String(fd.get('gitBranch') || '').trim() || 'main',
             }, { timeoutMs: 240000, keepAlive: true });
-            closeModal();
-            toast(gitRepoUrl ? 'Đã clone Git repository, build & triển khai website thành công.' : 'Đã triển khai website mới.');
+            closeModal({ force: true });
+            toast(
+              gitRepoUrl
+                ? t(`Đã clone Git, build & triển khai ${domain} thành công.`, `Cloned Git, built, and deployed ${domain} successfully.`)
+                : t(`Đã triển khai website ${domain} thành công.`, `Deployed website ${domain} successfully.`),
+            );
             await renderApps(container);
           } catch (err) {
             if (progNote) progNote.style.display = 'none';
@@ -1588,6 +2007,7 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
         `,
         {
           large: true,
+          onClose: () => URL.revokeObjectURL(objUrl),
           onMount(body) {
             body.querySelector('#fm-prev-dl')?.addEventListener('click', () => downloadSingleFile(node));
           },
@@ -2252,8 +2672,10 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
     });
 
     document.getElementById('fm-upload-input')?.addEventListener('change', async (e) => {
-      if (e.target.files?.length) {
-        await uploadMultipleFiles(e.target.files);
+      const files = e.target.files ? Array.from(e.target.files) : [];
+      e.target.value = '';
+      if (files.length) {
+        await uploadMultipleFiles(files);
       }
     });
 
@@ -2334,7 +2756,7 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
                 const newName = new FormData(e.target).get('newName');
                 try {
                   await api('POST', `/api/files/${encodeURIComponent(selectedAppId)}/${encodeURIComponent(btn.dataset.renameFile)}/rename`, { newName });
-                  closeModal();
+                  closeModal({ force: true });
                   toast(t('Đã đổi tên thành công.', 'Renamed successfully.'));
                   await loadNodes();
                 } catch (err) { toast(err.message, 'err'); }
@@ -2450,7 +2872,7 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
                 recursive: Boolean(body.querySelector('#fm-chmod-rec')?.checked),
                 dir: currentDir,
               });
-              closeModal();
+              closeModal({ force: true });
               toast(t(`Đã cập nhật quyền ${octInp.value.trim()} cho ${fileName}.`, `Updated permissions ${octInp.value.trim()} on ${fileName}.`));
               await loadNodes();
             } catch (err) {
@@ -2515,6 +2937,7 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
           stats.textContent = `${lines} lines · ${fmtBytes(byteLen)}`;
           dirtyEl.textContent = isDirty ? t('● Chưa lưu', '● Unsaved') : t('✓ Đã lưu', '✓ Saved');
           dirtyEl.className = isDirty ? 'st-warn mono' : 'st-ok mono';
+          body.dataset.dirty = isDirty ? '1' : '';
         };
         updateEditorMeta();
 
@@ -2567,7 +2990,7 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
           updateEditorMeta();
           toast(t(`Đã lưu ${node.name}`, `Saved ${node.name}`));
           if (closeAfter) {
-            closeModal();
+            closeModal({ force: true });
             await loadNodes();
           }
         };
@@ -2614,7 +3037,7 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
                 type: nodeType,
                 content: nodeType === 'file' ? String(fd.get('content') || '') : null,
               });
-              closeModal();
+              closeModal({ force: true });
               toast(t('Đã tạo thành công.', 'Created successfully.'));
               await loadNodes();
             } catch (err) {
@@ -2643,8 +3066,10 @@ export async function renderDatabases(container, renderSeq = state.renderSeq) {
 
   let activeDbTab = 'list';
   let studioDbId = Array.isArray(dbs) && dbs[0] ? dbs[0].id : '';
+  let dbTabSeq = 0;
 
   function draw() {
+    if (!isActiveRender(renderSeq, 'databases')) return;
     const selectedDbObj = (Array.isArray(dbs) ? dbs : []).find((d) => d.id === studioDbId) || null;
     const ssoQuery = state.token ? `fp_sso=${encodeURIComponent(state.token)}` : '';
     const panelDbBase = studioDbId
@@ -2695,7 +3120,7 @@ export async function renderDatabases(container, renderSeq = state.renderSeq) {
           <a class="btn btn-sm" href="${esc(officialPgaUrl)}" target="_blank" rel="noopener">/pgadmin/ ↗</a>
           ${!officialRunning ? `<button type="button" class="btn btn-sm" id="db-install-official-pma">${esc(officialInstalled ? t(`Khởi động ${pmaLabel}`, `Start ${pmaLabel}`) : t(`Cài ${pmaLabel}`, `Install ${pmaLabel}`))}</button>` : ''}
           ${!pgaRunning ? `<button type="button" class="btn btn-sm" id="db-install-official-pga">${esc(pgaInstalled ? t('Khởi động pgAdmin 4', 'Start pgAdmin 4') : t('Clone pgAdmin 4', 'Clone pgAdmin 4'))}</button>` : ''}
-          <button type="button" class="btn btn-primary" id="db-create-btn">${esc(t('Tạo Database mới', 'Create Database'))}</button>
+          <button type="button" class="btn btn-primary" id="db-create-btn">+ ${esc(t('Tạo Database mới', 'Create Database'))}</button>
         </div>
       </div>
 
@@ -2724,10 +3149,10 @@ export async function renderDatabases(container, renderSeq = state.renderSeq) {
                           ${d.linkedAppName ? `<div class="meta-line"><span>Web: <strong class="mono">${esc(d.linkedAppName)}</strong></span></div>` : ''}
                         </td>
                         <td>
-                          <div>${esc(d.engine)}</div>
-                          <div class="meta-line"><span class="${statusClass(d.status)}">${esc(d.status || 'online')}</span></div>
+                          <div style="font-weight:500">${esc(d.engine)}</div>
+                          <div class="meta-line" style="margin-top:3px"><span class="${badgeClass(d.status || 'online')}">${esc(d.status || 'online')}</span></div>
                         </td>
-                        <td class="mono">${esc(d.username)}</td>
+                        <td class="mono">${isSqlite ? '<span class="muted">local file</span>' : esc(d.username || '—')}</td>
                         <td class="right mono">${esc(connStr)} conn · ${esc(tblCount)} ${esc(t('bảng', 'tables'))} · ${Number(d.sizeMb || 0).toFixed(2)} MB</td>
                         <td class="right">
                           <div class="row" style="justify-content:flex-end">
@@ -2737,7 +3162,7 @@ export async function renderDatabases(container, renderSeq = state.renderSeq) {
                               : (!isSqlite ? `<button type="button" class="btn btn-sm btn-primary" data-db-pma="${esc(d.id)}" title="${esc(pmaLabel)} (/phpmyadmin/)">${esc(pmaLabel)}</button>` : '')
                             }
                             <button type="button" class="btn btn-sm" data-db-sql="${esc(d.id)}" data-name="${esc(d.name)}">${esc(t('Chạy SQL', 'Run SQL'))}</button>
-                            <button type="button" class="btn btn-sm" data-db-pw="${esc(d.id)}" data-name="${esc(d.name)}">${esc(t('Đổi MK', 'Password'))}</button>
+                            ${!isSqlite ? `<button type="button" class="btn btn-sm" data-db-pw="${esc(d.id)}" data-name="${esc(d.name)}">${esc(t('Đổi MK', 'Password'))}</button>` : ''}
                             <button type="button" class="btn btn-sm" data-db-export="${esc(d.id)}" data-name="${esc(d.name)}">${esc(t('Xuất .sql', 'Export .sql'))}</button>
                             <label class="btn btn-sm" style="cursor:pointer">
                               ${esc(t('Nhập .sql', 'Import .sql'))}
@@ -2778,7 +3203,7 @@ export async function renderDatabases(container, renderSeq = state.renderSeq) {
           <div class="surface-head" style="margin-bottom:10px">
             <div class="row">
               <strong>${esc(pmaLabel)} (phpmyadmin.net · MariaDB/MySQL)</strong>
-              <span class="${officialRunning ? 'st-ok' : 'st-warn'} mono">${esc(officialRunning ? t('Đang chạy (/phpmyadmin/)', 'Running (/phpmyadmin/)') : (officialInstalled ? t('Đã cài · Chưa chạy', 'Installed · Stopped') : t('Chưa tải', 'Not Installed')))}</span>
+              <span class="${officialRunning ? 'badge badge-ok' : 'badge badge-warn'} mono">${esc(officialRunning ? t('Đang chạy (/phpmyadmin/)', 'Running (/phpmyadmin/)') : (officialInstalled ? t('Đã cài · Chưa chạy', 'Installed · Stopped') : t('Chưa tải', 'Not Installed')))}</span>
             </div>
             <div class="row">
               <select class="select" id="pma-db-picker" style="width:auto">
@@ -2797,7 +3222,7 @@ export async function renderDatabases(container, renderSeq = state.renderSeq) {
           <div class="surface-head" style="margin-bottom:10px">
             <div class="row">
               <strong>${esc(pgaLabel)} (PostgreSQL Studio · /pgadmin/)</strong>
-              <span class="${pgaRunning ? 'st-ok' : 'st-warn'} mono">${esc(pgaRunning ? t('Đang chạy (/pgadmin/)', 'Running (/pgadmin/)') : (pgaInstalled ? t('Đã cài · Chưa chạy', 'Installed · Stopped') : t('Chưa clone / Cần đồng bộ', 'Not Cloned / Needs Sync')))}</span>
+              <span class="${pgaRunning ? 'badge badge-ok' : 'badge badge-warn'} mono">${esc(pgaRunning ? t('Đang chạy (/pgadmin/)', 'Running (/pgadmin/)') : (pgaInstalled ? t('Đã cài · Chưa chạy', 'Installed · Stopped') : t('Chưa clone / Cần đồng bộ', 'Not Cloned / Needs Sync')))}</span>
               <span class="meta-line mono">PostgreSQL DBs: ${pgDbs.length}</span>
             </div>
             <div class="row">
@@ -2845,13 +3270,14 @@ export async function renderDatabases(container, renderSeq = state.renderSeq) {
       `}
     `;
 
-    const syncDatabasesNow = async (showToast = false, redraw = true) => {
+    const syncDatabasesNow = async (showToast = false, redraw = true, guardSeq = dbTabSeq) => {
       try {
         const [freshDbs, freshPma, freshPga] = await Promise.all([
           api('GET', '/api/databases', undefined, { noCache: true }),
           api('GET', '/api/databases/phpmyadmin/status', undefined, { noCache: true }).catch(() => officialPma),
           api('GET', '/api/databases/pgadmin/status', undefined, { noCache: true }).catch(() => officialPga),
         ]);
+        if (!isActiveRender(renderSeq, 'databases') || guardSeq !== dbTabSeq) return;
         dbs = freshDbs;
         if (freshPma) officialPma = freshPma;
         if (freshPga) officialPga = freshPga;
@@ -2865,8 +3291,11 @@ export async function renderDatabases(container, renderSeq = state.renderSeq) {
           if (listBtn) listBtn.textContent = `${t('Danh sách DB', 'Databases')} (${Array.isArray(dbs) ? dbs.length : 0})`;
           const picker = document.getElementById('pma-db-picker');
           if (picker) {
+            const listForPicker = activeDbTab === 'official'
+              ? (Array.isArray(dbs) ? dbs : []).filter((d) => !String(d.engine || '').toLowerCase().includes('postgre'))
+              : (Array.isArray(dbs) ? dbs : []);
             const firstOpt = picker.querySelector('option[value=""]')?.outerHTML || `<option value="">${esc(t('-- Chọn Database --', '-- Select Database --'))}</option>`;
-            picker.innerHTML = firstOpt + (Array.isArray(dbs) ? dbs : []).map((d) => `<option value="${esc(d.id)}" ${d.id === studioDbId ? 'selected' : ''}>${esc(d.name)} (${esc(d.engine)})</option>`).join('');
+            picker.innerHTML = firstOpt + listForPicker.map((d) => `<option value="${esc(d.id)}" ${d.id === studioDbId ? 'selected' : ''}>${esc(d.name)} (${esc(d.engine)})</option>`).join('');
           }
         }
         if (showToast) {
@@ -2880,47 +3309,34 @@ export async function renderDatabases(container, renderSeq = state.renderSeq) {
       }
     };
 
+    const switchDbTab = (nextTab) => {
+      if (activeDbTab === nextTab) return;
+      activeDbTab = nextTab;
+      const mySeq = ++dbTabSeq;
+      draw();
+      if (nextTab === 'list') {
+        syncDatabasesNow(false, true, mySeq);
+      } else if (nextTab !== 'config') {
+        syncDatabasesNow(false, false, mySeq);
+      }
+    };
+
     document.getElementById('fp-sql-iframe')?.addEventListener('load', () => {
-      syncDatabasesNow(false, false);
+      syncDatabasesNow(false, false, dbTabSeq);
     });
 
-    document.getElementById('db-tab-list')?.addEventListener('click', async () => {
-      activeDbTab = 'list';
-      draw();
-      await syncDatabasesNow(false, true);
+    document.getElementById('db-tab-list')?.addEventListener('click', () => switchDbTab('list'));
+    document.getElementById('db-tab-studio')?.addEventListener('click', () => switchDbTab('studio'));
+    document.getElementById('db-tab-official')?.addEventListener('click', () => switchDbTab('official'));
+    document.getElementById('db-tab-pgadmin')?.addEventListener('click', () => switchDbTab('pgadmin'));
+    document.getElementById('db-tab-config')?.addEventListener('click', () => switchDbTab('config'));
+    document.getElementById('switch-to-official-tab')?.addEventListener('click', () => switchDbTab('official'));
+    document.getElementById('switch-to-pgadmin-tab')?.addEventListener('click', () => switchDbTab('pgadmin'));
+    document.getElementById('switch-to-panel-tab')?.addEventListener('click', () => switchDbTab('studio'));
+    document.getElementById('db-sync-btn')?.addEventListener('click', (e) => {
+      const mySeq = ++dbTabSeq;
+      withBusy(e.currentTarget, () => syncDatabasesNow(true, activeDbTab === 'list', mySeq));
     });
-    document.getElementById('db-tab-studio')?.addEventListener('click', async () => {
-      await syncDatabasesNow(false, false);
-      activeDbTab = 'studio';
-      draw();
-    });
-    document.getElementById('db-tab-official')?.addEventListener('click', async () => {
-      await syncDatabasesNow(false, false);
-      activeDbTab = 'official';
-      draw();
-    });
-    document.getElementById('db-tab-pgadmin')?.addEventListener('click', async () => {
-      await syncDatabasesNow(false, false);
-      activeDbTab = 'pgadmin';
-      draw();
-    });
-    document.getElementById('db-tab-config')?.addEventListener('click', () => { activeDbTab = 'config'; draw(); });
-    document.getElementById('switch-to-official-tab')?.addEventListener('click', async () => {
-      await syncDatabasesNow(false, false);
-      activeDbTab = 'official';
-      draw();
-    });
-    document.getElementById('switch-to-pgadmin-tab')?.addEventListener('click', async () => {
-      await syncDatabasesNow(false, false);
-      activeDbTab = 'pgadmin';
-      draw();
-    });
-    document.getElementById('switch-to-panel-tab')?.addEventListener('click', async () => {
-      await syncDatabasesNow(false, false);
-      activeDbTab = 'studio';
-      draw();
-    });
-    document.getElementById('db-sync-btn')?.addEventListener('click', (e) => withBusy(e.currentTarget, () => syncDatabasesNow(true, true)));
     document.getElementById('pma-db-picker')?.addEventListener('change', (e) => {
       studioDbId = e.target.value;
       draw();
@@ -2932,6 +3348,7 @@ export async function renderDatabases(container, renderSeq = state.renderSeq) {
         const installedName = officialPma?.displayName || `Myphpadmin ${officialPma?.version || '5.2.3'}`;
         toast(t(`Đã cài đặt & khởi chạy ${installedName} tại /phpmyadmin/!`, `Installed & started ${installedName} at /phpmyadmin/!`));
         activeDbTab = 'official';
+        ++dbTabSeq;
         draw();
       } catch (err) {
         toast(err.message || t(`Không thể cài đặt ${pmaLabel}.`, `Failed to install ${pmaLabel}.`), 'err');
@@ -2946,7 +3363,8 @@ export async function renderDatabases(container, renderSeq = state.renderSeq) {
         officialPga = await api('POST', '/api/databases/pgadmin/install', {}, { timeoutMs: 360000, keepAlive: true });
         const installedName = officialPga?.displayName || 'pgAdmin 4';
         toast(t(`Đã clone & khởi chạy ${installedName} tại /pgadmin/!`, `Cloned & started ${installedName} at /pgadmin/!`));
-        await syncDatabasesNow(false, false);
+        const mySeq = ++dbTabSeq;
+        await syncDatabasesNow(false, false, mySeq);
         activeDbTab = 'pgadmin';
         draw();
       } catch (err) {
@@ -2959,24 +3377,21 @@ export async function renderDatabases(container, renderSeq = state.renderSeq) {
     container.querySelectorAll('[data-db-panel-studio]').forEach((btn) => {
       btn.addEventListener('click', () => {
         studioDbId = btn.dataset.dbPanelStudio;
-        activeDbTab = 'studio';
-        draw();
+        switchDbTab('studio');
       });
     });
 
     container.querySelectorAll('[data-db-pma]').forEach((btn) => {
       btn.addEventListener('click', () => {
         studioDbId = btn.dataset.dbPma;
-        activeDbTab = 'official';
-        draw();
+        switchDbTab('official');
       });
     });
 
     container.querySelectorAll('[data-db-pga]').forEach((btn) => {
       btn.addEventListener('click', () => {
         studioDbId = btn.dataset.dbPga;
-        activeDbTab = 'pgadmin';
-        draw();
+        switchDbTab('pgadmin');
       });
     });
 
@@ -3004,174 +3419,72 @@ export async function renderDatabases(container, renderSeq = state.renderSeq) {
   }
 
   function bindDatabaseRowActions() {
-
-  document.getElementById('db-create-btn')?.addEventListener('click', () => {
-    openModal('Tạo cơ sở dữ liệu SQL mới', `
-      <form id="db-create-form">
-        <div class="form-grid">
-          <div class="field">
-            <label>Tên Database</label>
-            <input class="input mono" name="name" placeholder="app_prod_db" required />
+    document.getElementById('db-create-btn')?.addEventListener('click', () => {
+      openModal('Tạo cơ sở dữ liệu SQL mới', `
+        <form id="db-create-form">
+          <div class="form-grid">
+            <div class="field">
+              <label>Tên Database</label>
+              <input class="input mono" name="name" placeholder="app_prod_db" required />
+            </div>
+            <div class="field">
+              <label>Hệ quản trị SQL</label>
+              <select class="select" name="engine" id="db-create-engine">
+                <option value="MariaDB 11.4" selected>MariaDB 11.4 (MySQL · Đồng bộ Myphpadmin)</option>
+                <option value="PostgreSQL 17">PostgreSQL 17 (Đồng bộ pgAdmin 4)</option>
+                <option value="SQLite 3 (WAL · Pure Rust)">SQLite 3 (WAL · Pure Rust)</option>
+              </select>
+            </div>
+            <div class="field" id="db-create-user-field">
+              <label>Tài khoản DB (để trống = tự đặt theo tên DB)</label>
+              <input class="input mono" name="username" placeholder="app_usr" />
+            </div>
+            <div class="field" id="db-create-pw-field">
+              <label>Mật khẩu (để trống = tự sinh)</label>
+              <input class="input mono" name="password" type="password" />
+            </div>
           </div>
-          <div class="field">
-            <label>Hệ quản trị SQL</label>
-            <select class="select" name="engine">
-              <option value="MariaDB 11.4" selected>MariaDB 11.4 (MySQL · Đồng bộ Myphpadmin)</option>
-              <option value="PostgreSQL 17">PostgreSQL 17</option>
-              <option value="SQLite 3 (WAL · Pure Rust)">SQLite 3 (WAL · Pure Rust)</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>Tài khoản DB</label>
-            <input class="input mono" name="username" placeholder="app_usr" />
-          </div>
-          <div class="field">
-            <label>Mật khẩu (để trống = tự sinh)</label>
-            <input class="input mono" name="password" type="password" />
-          </div>
-        </div>
-        <div class="row" style="justify-content:flex-end;margin-top:12px">
-          <button type="submit" class="btn btn-primary" id="db-create-sub">Tạo Database</button>
-        </div>
-      </form>
-    `, {
-      onMount(body) {
-        body.querySelector('#db-create-form')?.addEventListener('submit', async (e) => {
-          e.preventDefault();
-          await withBusy(body.querySelector('#db-create-sub'), async () => {
-            const fd = new FormData(e.target);
-            const engine = String(fd.get('engine') || 'MariaDB 11.4');
-            const defaultCollation = engine.toLowerCase().includes('mariadb') || engine.toLowerCase().includes('mysql')
-              ? 'utf8mb4_unicode_ci'
-              : (engine.toLowerCase().includes('postgres') ? 'en_US.UTF-8' : 'UTF-8');
-            try {
-              await api('POST', '/api/databases', {
-                name: String(fd.get('name') || '').trim(),
-                engine,
-                username: String(fd.get('username') || '').trim(),
-                password: String(fd.get('password') || '').trim() || null,
-                collation: defaultCollation,
-                linkedAppId: '',
-              }, { timeoutMs: 180000, keepAlive: true });
-              closeModal();
-              toast('Đã tạo database mới.');
-              await renderDatabases(container);
-            } catch (err) {
-              toast(err.message, 'err');
-            }
-          });
-        });
-      },
-    });
-  });
-
-  container.querySelectorAll('[data-db-sql]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      openModal(`SQL Console — ${btn.dataset.name}`, `
-        <form id="sql-run-form">
-          <div class="field">
-            <label>Câu lệnh SQL</label>
-            <textarea class="textarea" name="query" placeholder="SELECT sqlite_version();"></textarea>
-          </div>
-          <div class="row" style="justify-content:flex-end;margin-bottom:12px">
-            <button type="submit" class="btn btn-primary" id="sql-run-sub">Thực thi SQL</button>
-          </div>
-        </form>
-        <div id="sql-result-box"></div>
-      `, {
-        large: true,
-        onMount(body) {
-          body.querySelector('#sql-run-form')?.addEventListener('submit', async (e) => {
-            e.preventDefault();
-            await withBusy(body.querySelector('#sql-run-sub'), async () => {
-              const query = body.querySelector('textarea[name="query"]').value;
-              const out = body.querySelector('#sql-result-box');
-              out.innerHTML = '<div class="empty-state">Đang thực thi…</div>';
-              try {
-                const res = await api('POST', `/api/databases/${encodeURIComponent(btn.dataset.dbSql)}/query`, { query });
-                const cols = res.columns || [];
-                const rows = res.rows || [];
-                out.innerHTML = `
-                  <div class="meta-line" style="margin-bottom:8px">
-                    <span class="${res.success ? 'st-ok' : 'st-err'}">${esc(res.commandTag || 'OK')}</span>
-                    <span>·</span>
-                    <span class="mono">${Number(res.executionTimeMs || 0).toFixed(2)} ms</span>
-                    <span>·</span>
-                    <span class="mono">${rows.length} dòng</span>
-                  </div>
-                  ${cols.length ? `
-                    <div class="table-wrap">
-                      <table class="data-table">
-                        <thead><tr>${cols.map((c) => `<th class="mono">${esc(c)}</th>`).join('')}</tr></thead>
-                        <tbody>${rows.map((r) => `<tr>${cols.map((c) => `<td class="mono">${esc(r[c] ?? 'NULL')}</td>`).join('')}</tr>`).join('')}</tbody>
-                      </table>
-                    </div>
-                  ` : '<div class="empty-state">Thực thi thành công (không có tập kết quả trả về).</div>'}
-                `;
-              } catch (err) {
-                out.innerHTML = `<div class="alert-err">${esc(err.message)}</div>`;
-              }
-            });
-          });
-        },
-      });
-    });
-  });
-
-  container.querySelectorAll('[data-db-export]').forEach((btn) => {
-    btn.addEventListener('click', () => withBusy(btn, async () => {
-      try {
-        const blob = await api('GET', `/api/databases/${encodeURIComponent(btn.dataset.dbExport)}/export?download=1`, undefined, { responseType: 'blob' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `${btn.dataset.name}.sql`;
-        a.click();
-        URL.revokeObjectURL(url);
-        toast(`Đã tải bản sao lưu ${btn.dataset.name}.sql`);
-      } catch (err) {
-        toast(err.message, 'err');
-      }
-    }));
-  });
-
-  container.querySelectorAll('[data-db-import]').forEach((input) => {
-    input.addEventListener('change', async (e) => {
-      const file = e.target.files?.[0];
-      if (!file) return;
-      try {
-        const text = await file.text();
-        await api('POST', `/api/databases/${encodeURIComponent(input.dataset.dbImport)}/import`, text, { rawBody: true, contentType: 'application/sql' });
-        toast(`Đã nhập tệp ${file.name} thành công.`);
-        await renderDatabases(container);
-      } catch (err) {
-        toast(err.message, 'err');
-      }
-    });
-  });
-
-  container.querySelectorAll('[data-db-pw]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      openModal(`Đổi mật khẩu Database — ${btn.dataset.name}`, `
-        <form id="db-pw-form">
-          <div class="field">
-            <label>Mật khẩu mới (tối thiểu 8 ký tự)</label>
-            <input class="input mono" name="password" type="password" minlength="8" required />
-          </div>
-          <div class="row" style="justify-content:flex-end">
-            <button type="submit" class="btn btn-primary" id="db-pw-sub">Cập nhật mật khẩu</button>
+          <div class="row" style="justify-content:flex-end;margin-top:12px">
+            <button type="submit" class="btn btn-primary" id="db-create-sub">Tạo Database</button>
           </div>
         </form>
       `, {
         onMount(body) {
-          body.querySelector('#db-pw-form')?.addEventListener('submit', async (e) => {
+          const engSel = body.querySelector('#db-create-engine');
+          const uField = body.querySelector('#db-create-user-field');
+          const pField = body.querySelector('#db-create-pw-field');
+          const syncSqlAuthFields = () => {
+            const isSqlite = String(engSel?.value || '').toLowerCase().includes('sqlite');
+            if (uField) uField.style.display = isSqlite ? 'none' : '';
+            if (pField) pField.style.display = isSqlite ? 'none' : '';
+          };
+          engSel?.addEventListener('change', syncSqlAuthFields);
+          syncSqlAuthFields();
+
+          body.querySelector('input[name="name"]')?.focus();
+          body.querySelector('#db-create-form')?.addEventListener('submit', async (e) => {
             e.preventDefault();
-            await withBusy(body.querySelector('#db-pw-sub'), async () => {
-              const password = String(new FormData(e.target).get('password') || '');
+            await withBusy(body.querySelector('#db-create-sub'), async () => {
+              const fd = new FormData(e.target);
+              const engine = String(fd.get('engine') || 'MariaDB 11.4');
+              const isSqlite = engine.toLowerCase().includes('sqlite');
+              const dbName = String(fd.get('name') || '').trim();
+              const rawUser = String(fd.get('username') || '').trim();
+              const defaultCollation = engine.toLowerCase().includes('mariadb') || engine.toLowerCase().includes('mysql')
+                ? 'utf8mb4_unicode_ci'
+                : (engine.toLowerCase().includes('postgres') ? 'en_US.UTF-8' : 'UTF-8');
               try {
-                await api('PUT', `/api/databases/${encodeURIComponent(btn.dataset.dbPw)}/password`, { password });
-                closeModal();
-                toast(`Đã cập nhật mật khẩu cho ${btn.dataset.name}.`);
+                await api('POST', '/api/databases', {
+                  name: dbName,
+                  engine,
+                  username: isSqlite ? '' : (rawUser || dbName.slice(0, 28)),
+                  password: isSqlite ? null : (String(fd.get('password') || '').trim() || null),
+                  collation: defaultCollation,
+                  linkedAppId: '',
+                }, { timeoutMs: 180000, keepAlive: true });
+                closeModal({ force: true });
+                toast('Đã tạo database mới.');
+                await renderDatabases(container);
               } catch (err) {
                 toast(err.message, 'err');
               }
@@ -3180,21 +3493,139 @@ export async function renderDatabases(container, renderSeq = state.renderSeq) {
         },
       });
     });
-  });
 
-  container.querySelectorAll('[data-db-del]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      confirmAction('Xóa Database', `Xác nhận xóa vĩnh viễn database ${btn.dataset.name}? Dữ liệu sẽ không thể khôi phục.`, () => withBusy(btn, async () => {
+    container.querySelectorAll('[data-db-sql]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        openModal(`SQL Console — ${btn.dataset.name}`, `
+          <form id="sql-run-form">
+            <div class="field">
+              <label>Câu lệnh SQL</label>
+              <textarea class="textarea" name="query" placeholder="SELECT 1;"></textarea>
+            </div>
+            <div class="row" style="justify-content:flex-end;margin-bottom:12px">
+              <button type="submit" class="btn btn-primary" id="sql-run-sub">Thực thi SQL</button>
+            </div>
+          </form>
+          <div id="sql-result-box"></div>
+        `, {
+          large: true,
+          onMount(body) {
+            body.querySelector('#sql-run-form')?.addEventListener('submit', async (e) => {
+              e.preventDefault();
+              await withBusy(body.querySelector('#sql-run-sub'), async () => {
+                const query = body.querySelector('textarea[name="query"]').value;
+                const out = body.querySelector('#sql-result-box');
+                out.innerHTML = '<div class="empty-state">Đang thực thi…</div>';
+                try {
+                  const res = await api('POST', `/api/databases/${encodeURIComponent(btn.dataset.dbSql)}/query`, { query });
+                  const cols = res.columns || [];
+                  const rows = res.rows || [];
+                  out.innerHTML = `
+                    <div class="meta-line" style="margin-bottom:8px">
+                      <span class="${res.success ? 'badge badge-ok' : 'badge badge-err'}">${esc(res.commandTag || 'OK')}</span>
+                      <span>·</span>
+                      <span class="mono">${Number(res.executionTimeMs || 0).toFixed(2)} ms</span>
+                      <span>·</span>
+                      <span class="mono">${rows.length} dòng</span>
+                    </div>
+                    ${cols.length ? `
+                      <div class="table-wrap">
+                        <table class="data-table">
+                          <thead><tr>${cols.map((c) => `<th class="mono">${esc(c)}</th>`).join('')}</tr></thead>
+                          <tbody>${rows.map((r) => `<tr>${cols.map((c) => `<td class="mono">${esc(r[c] ?? 'NULL')}</td>`).join('')}</tr>`).join('')}</tbody>
+                        </table>
+                      </div>
+                    ` : '<div class="empty-state">Thực thi thành công (không có tập kết quả trả về).</div>'}
+                  `;
+                } catch (err) {
+                  out.innerHTML = `<div class="alert-err">${esc(err.message)}</div>`;
+                }
+              });
+            });
+          },
+        });
+      });
+    });
+
+    container.querySelectorAll('[data-db-export]').forEach((btn) => {
+      btn.addEventListener('click', () => withBusy(btn, async () => {
         try {
-          await api('DELETE', `/api/databases/${encodeURIComponent(btn.dataset.dbDel)}`);
-          toast(`Đã xóa database ${btn.dataset.name}`);
-          await renderDatabases(container);
+          const blob = await api('GET', `/api/databases/${encodeURIComponent(btn.dataset.dbExport)}/export?download=1`, undefined, { responseType: 'blob' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `${btn.dataset.name}.sql`;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 3000);
+          toast(`Đã tải bản sao lưu ${btn.dataset.name}.sql`);
         } catch (err) {
           toast(err.message, 'err');
         }
       }));
     });
-  });
+
+    container.querySelectorAll('[data-db-import]').forEach((input) => {
+      input.addEventListener('change', async (e) => {
+        const file = e.target.files?.[0];
+        e.target.value = '';
+        if (!file) return;
+        try {
+          const text = await file.text();
+          await api('POST', `/api/databases/${encodeURIComponent(input.dataset.dbImport)}/import`, text, { rawBody: true, contentType: 'application/sql' });
+          toast(`Đã nhập tệp ${file.name} thành công.`);
+          await renderDatabases(container);
+        } catch (err) {
+          toast(err.message, 'err');
+        }
+      });
+    });
+
+    container.querySelectorAll('[data-db-pw]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        openModal(`Đổi mật khẩu Database — ${btn.dataset.name}`, `
+          <form id="db-pw-form">
+            <div class="field">
+              <label>Mật khẩu mới (tối thiểu 8 ký tự)</label>
+              <input class="input mono" name="password" type="password" minlength="8" required />
+            </div>
+            <div class="row" style="justify-content:flex-end">
+              <button type="submit" class="btn btn-primary" id="db-pw-sub">Cập nhật mật khẩu</button>
+            </div>
+          </form>
+        `, {
+          onMount(body) {
+            body.querySelector('input[name="password"]')?.focus();
+            body.querySelector('#db-pw-form')?.addEventListener('submit', async (e) => {
+              e.preventDefault();
+              await withBusy(body.querySelector('#db-pw-sub'), async () => {
+                const password = String(new FormData(e.target).get('password') || '');
+                try {
+                  await api('PUT', `/api/databases/${encodeURIComponent(btn.dataset.dbPw)}/password`, { password });
+                  closeModal({ force: true });
+                  toast(`Đã cập nhật mật khẩu cho ${btn.dataset.name}.`);
+                } catch (err) {
+                  toast(err.message, 'err');
+                }
+              });
+            });
+          },
+        });
+      });
+    });
+
+    container.querySelectorAll('[data-db-del]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        confirmAction('Xóa Database', `Xác nhận xóa vĩnh viễn database ${btn.dataset.name}? Dữ liệu sẽ không thể khôi phục.`, () => withBusy(btn, async () => {
+          try {
+            await api('DELETE', `/api/databases/${encodeURIComponent(btn.dataset.dbDel)}`);
+            toast(`Đã xóa database ${btn.dataset.name}`);
+            await renderDatabases(container);
+          } catch (err) {
+            toast(err.message, 'err');
+          }
+        }));
+      });
+    });
   }
 
   draw();

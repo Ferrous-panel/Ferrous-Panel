@@ -474,6 +474,7 @@ pub fn create_node(
         "directory" => {
             std::fs::create_dir_all(target.as_path())?;
             std::fs::set_permissions(target.as_path(), std::fs::Permissions::from_mode(mode.mode()))?;
+            try_chown_www_data(target.as_path());
         }
         "file" => {
             atomic_write_file(
@@ -481,6 +482,7 @@ pub fn create_node(
                 content.unwrap_or("").as_bytes(),
                 mode.mode(),
             )?;
+            try_chown_www_data(target.as_path());
         }
         other => {
             return Err(PanelError::Validation(format!(
@@ -490,6 +492,30 @@ pub fn create_node(
     }
 
     list_files(app_id, store, config)
+}
+
+fn resolve_www_data_ids() -> Option<(u32, u32)> {
+    static IDS: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *IDS.get_or_init(|| {
+        let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+        for line in passwd.lines() {
+            if let Some(rest) = line.strip_prefix("www-data:") {
+                let mut parts = rest.split(':');
+                let _pw = parts.next()?;
+                let uid = parts.next()?.trim().parse::<u32>().ok()?;
+                let gid = parts.next()?.trim().parse::<u32>().ok()?;
+                return Some((uid, gid));
+            }
+        }
+        None
+    })
+}
+
+fn try_chown_www_data(path: &Path) {
+    #[cfg(unix)]
+    if let Some((uid, gid)) = resolve_www_data_ids() {
+        let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
+    }
 }
 
 pub fn update_file(
@@ -523,6 +549,7 @@ pub fn update_file(
     };
 
     atomic_write_file(target.as_path(), content.as_bytes(), mode)?;
+    try_chown_www_data(target.as_path());
     list_files(app_id, store, config)
 }
 
@@ -1022,6 +1049,7 @@ pub fn upload_raw_file(
         }
     }
     atomic_write_file(target.as_path(), bytes, 0o644)?;
+    try_chown_www_data(target.as_path());
     list_files(app_id, store, config)
 }
 

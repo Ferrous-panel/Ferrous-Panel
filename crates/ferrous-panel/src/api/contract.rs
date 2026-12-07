@@ -119,6 +119,11 @@ pub enum WebsiteRuntimeType {
     CppZigDaemon,
     #[serde(rename = "WebAssembly (WASI Wasmtime)")]
     WasiWasmtime,
+    #[serde(
+        rename = "Reverse Proxy (Upstream Port)",
+        alias = "Reverse Proxy"
+    )]
+    ReverseProxy,
     #[serde(rename = "Static HTML / SPA")]
     StaticHtmlSpa,
 }

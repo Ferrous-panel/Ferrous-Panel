@@ -370,8 +370,23 @@ impl WebServerEngine for NginxEngine {
             } else {
                 auth.label.trim().replace('"', "'")
             };
+            let auth_handler_body = match &spec.mode {
+                SiteMode::ReverseProxy { upstream } => format!(
+                    "        proxy_pass http://{upstream};\n        proxy_http_version 1.1;\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;"
+                ),
+                SiteMode::PhpFpm {
+                    php_version,
+                    index_file,
+                } => format!(
+                    "        try_files $uri $uri/ /{index_file}?$query_string;\n        location ~ \\.php$ {{\n            include snippets/fastcgi-php.conf;\n            fastcgi_pass unix:{};\n        }}",
+                    php_version.socket_path()
+                ),
+                SiteMode::StaticSpa { .. } | SiteMode::Unsupported => {
+                    "        try_files $uri $uri/ =404;".to_string()
+                }
+            };
             extra_locations.push_str(&format!(
-                "    location ^~ {clean_path} {{\n        auth_basic \"{realm}\";\n        auth_basic_user_file {};\n        try_files $uri $uri/ =404;\n    }}\n\n",
+                "    location ^~ {clean_path} {{\n        auth_basic \"{realm}\";\n        auth_basic_user_file {};\n{auth_handler_body}\n    }}\n\n",
                 htpasswd_file.display()
             ));
         }
@@ -399,6 +414,16 @@ impl WebServerEngine for NginxEngine {
             "        return 301 $scheme://$http_host/phpmyadmin/;\n",
             "    }\n\n",
             "    location ^~ /phpmyadmin/ {\n",
+            "        proxy_pass http://127.0.0.1:888;\n",
+            "        proxy_set_header Host $http_host;\n",
+            "        proxy_set_header X-Real-IP $remote_addr;\n",
+            "        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n",
+            "        proxy_set_header X-Forwarded-Proto $scheme;\n",
+            "    }\n\n",
+            "    location = /pgadmin {\n",
+            "        return 301 $scheme://$http_host/pgadmin/;\n",
+            "    }\n\n",
+            "    location ^~ /pgadmin/ {\n",
             "        proxy_pass http://127.0.0.1:888;\n",
             "        proxy_set_header Host $http_host;\n",
             "        proxy_set_header X-Real-IP $remote_addr;\n",

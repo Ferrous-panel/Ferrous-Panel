@@ -1560,3 +1560,194 @@ fn cpanel_cron_and_tar_zstd_backups_with_sha256_verification() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn website_setup_guards_reverse_proxy_autodb_and_delete_options() -> Result<()> {
+    run_async(async {
+        let ws = TempWorkspace::new("website-guards")?;
+        let dummy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 80);
+        let (cfg, _exec, shared, pw) = setup_test_state(&ws, dummy_addr)?;
+        let app = init_service(App::new().configure(|c| configure_app(c, shared.clone()))).await;
+        let token = login_token!(&app, &cfg.admin_username, &pw);
+
+        // 1. Deploy daemon app with internalPort=0 (auto-assign) + createDatabase=true with blank dbName
+        let deploy_req = TestRequest::post()
+            .uri("/api/apps")
+            .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
+            .set_json(json!({
+                "name": "Auto DB API",
+                "framework": "Python / FastAPI",
+                "domain": "api-auto.example.com",
+                "aliases": ["v1.api-auto.example.com"],
+                "internalPort": 0,
+                "workingDir": "",
+                "execCommand": "",
+                "workers": 1,
+                "memoryLimitMb": 256,
+                "sslEnabled": false,
+                "http3Quic": false,
+                "websocketEnabled": true,
+                "rateLimitRps": 0,
+                "createDatabase": true,
+                "dbEngine": "SQLite 3 (WAL · Pure Rust)",
+                "dbName": "",
+                "dbUser": "",
+                "dbPassword": "",
+                "createFtp": false,
+                "ftpUser": "",
+                "gitRepoUrl": "",
+                "gitBranch": "main"
+            }))
+            .to_request();
+        let deploy_resp = try_call_service(&app, deploy_req)
+            .await
+            .map_err(|e| anyhow::anyhow!("deploy auto-db app failed: {e}"))?;
+        ensure_eq(&deploy_resp.status(), &StatusCode::OK, "POST /api/apps auto-db")?;
+        let created: Value = serde_json::from_slice(
+            &to_bytes(deploy_resp.into_body())
+                .await
+                .map_err(|e| anyhow::anyhow!("body error: {e}"))?,
+        )?;
+        let app_id = created["id"]
+            .as_str()
+            .context("created app id missing")?
+            .to_string();
+        let assigned_port = created["internalPort"].as_u64().unwrap_or(0);
+        ensure(
+            assigned_port >= 3001,
+            "internalPort=0 must auto-assign an available unreserved port >= 3001",
+        )?;
+        let linked_db = created["linkedDbName"]
+            .as_str()
+            .context("linkedDbName must be populated even when dbName input was blank")?
+            .to_string();
+        ensure(!linked_db.is_empty(), "derived linkedDbName must be non-empty")?;
+        let env_vars = created["envVars"]
+            .as_array()
+            .context("envVars array missing")?;
+        ensure(
+            env_vars
+                .iter()
+                .any(|item| item["key"].as_str() == Some("DATABASE_URL")),
+            "DATABASE_URL must be injected and persisted in app.envVars before systemd boot",
+        )?;
+        let unit_name = created["systemdUnit"].as_str().unwrap_or("");
+        ensure(!unit_name.is_empty(), "Python/FastAPI must generate a systemd unit")?;
+        let unit_content = std::fs::read_to_string(cfg.systemd_unit_dir.join(unit_name))?;
+        ensure(
+            unit_content.contains("DATABASE_URL=") && unit_content.contains(&format!("PORT={assigned_port}")),
+            "systemd unit must include injected DATABASE_URL and PORT env vars",
+        )?;
+
+        // 2. Duplicate domain deployment must be rejected with 409 Conflict
+        let dup_req = TestRequest::post()
+            .uri("/api/apps")
+            .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
+            .set_json(json!({
+                "name": "Duplicate Site",
+                "framework": "Static HTML / SPA",
+                "domain": "api-auto.example.com",
+                "internalPort": 0
+            }))
+            .to_request();
+        let dup_resp = try_call_service(&app, dup_req)
+            .await
+            .map_err(|e| anyhow::anyhow!("dup domain probe failed: {e}"))?;
+        ensure_eq(
+            &dup_resp.status(),
+            &StatusCode::CONFLICT,
+            "duplicate primary domain must return 409 Conflict",
+        )?;
+
+        // 3. Reserved system port (e.g. 22 SSH) must be rejected with 400 Bad Request
+        let reserved_req = TestRequest::post()
+            .uri("/api/apps")
+            .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
+            .set_json(json!({
+                "name": "Bad Port App",
+                "framework": "Axum (Rust)",
+                "domain": "badport.example.com",
+                "internalPort": 22
+            }))
+            .to_request();
+        let reserved_resp = try_call_service(&app, reserved_req)
+            .await
+            .map_err(|e| anyhow::anyhow!("reserved port probe failed: {e}"))?;
+        ensure_eq(
+            &reserved_resp.status(),
+            &StatusCode::BAD_REQUEST,
+            "reserved system port 22 must be rejected with 400",
+        )?;
+
+        // 4. Reverse Proxy (Upstream Port) deploys cleanly without creating a systemd unit
+        let rp_req = TestRequest::post()
+            .uri("/api/apps")
+            .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
+            .set_json(json!({
+                "name": "Docker Upstream",
+                "framework": "Reverse Proxy (Upstream Port)",
+                "domain": "proxy.example.com",
+                "internalPort": 9091,
+                "sslEnabled": false,
+                "websocketEnabled": true
+            }))
+            .to_request();
+        let rp_resp = try_call_service(&app, rp_req)
+            .await
+            .map_err(|e| anyhow::anyhow!("reverse proxy deploy failed: {e}"))?;
+        ensure_eq(&rp_resp.status(), &StatusCode::OK, "POST /api/apps Reverse Proxy")?;
+        let rp_created: Value = serde_json::from_slice(
+            &to_bytes(rp_resp.into_body())
+                .await
+                .map_err(|e| anyhow::anyhow!("body error: {e}"))?,
+        )?;
+        ensure_eq(
+            &rp_created["systemdUnit"].as_str(),
+            &Some(""),
+            "Reverse Proxy runtime must not create a managed systemd unit",
+        )?;
+
+        // 5. DELETE /api/apps/{id}?deleteFiles=true&deleteDb=true wipes directory and drops linked DB
+        let site_dir = cfg.wwwroot.join("api-auto.example.com");
+        ensure(site_dir.is_dir(), "site working directory exists before delete")?;
+        let del_req = TestRequest::delete()
+            .uri(&format!("/api/apps/{app_id}?deleteFiles=true&deleteDb=true"))
+            .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
+            .to_request();
+        let del_resp = try_call_service(&app, del_req)
+            .await
+            .map_err(|e| anyhow::anyhow!("delete with options failed: {e}"))?;
+        ensure_eq(
+            &del_resp.status(),
+            &StatusCode::OK,
+            "DELETE /api/apps/{id}?deleteFiles=true&deleteDb=true",
+        )?;
+        ensure(
+            !site_dir.exists(),
+            "deleteFiles=true must remove website directory under wwwroot",
+        )?;
+
+        let dbs_req = TestRequest::get()
+            .uri("/api/databases")
+            .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
+            .to_request();
+        let dbs_resp = try_call_service(&app, dbs_req)
+            .await
+            .map_err(|e| anyhow::anyhow!("list dbs failed: {e}"))?;
+        let dbs_list: Value = serde_json::from_slice(
+            &to_bytes(dbs_resp.into_body())
+                .await
+                .map_err(|e| anyhow::anyhow!("body error: {e}"))?,
+        )?;
+        let still_has_db = dbs_list
+            .as_array()
+            .map(|arr| arr.iter().any(|d| d["name"].as_str() == Some(&linked_db)))
+            .unwrap_or(false);
+        ensure(
+            !still_has_db,
+            "deleteDb=true must drop the linked database from the panel",
+        )?;
+
+        Ok(())
+    })
+}

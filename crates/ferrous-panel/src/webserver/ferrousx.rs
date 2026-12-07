@@ -339,9 +339,10 @@ server_tokens = false\n"
                 } else if in_ssl && cert_exists && key_exists {
                     if t.starts_with("cert_path") {
                         if let Some(ref cp) = cert_val {
-                            if std::fs::symlink_metadata(cp)
-                                .map(|m| m.file_type().is_symlink())
-                                .unwrap_or(false)
+                            if !cp.starts_with("/etc/letsencrypt/live/")
+                                && std::fs::symlink_metadata(cp)
+                                    .map(|m| m.file_type().is_symlink())
+                                    .unwrap_or(false)
                             {
                                 if let Ok(canon) = std::fs::canonicalize(cp) {
                                     let _ = writeln!(out, "cert_path = \"{}\"", canon.display());
@@ -352,19 +353,20 @@ server_tokens = false\n"
                         }
                     } else if t.starts_with("key_path") {
                         if let Some(ref kp) = key_val {
-                            if std::fs::symlink_metadata(kp)
-                                .map(|m| m.file_type().is_symlink())
-                                .unwrap_or(false)
-                            {
-                                if let Ok(canon) = std::fs::canonicalize(kp) {
-                                    #[cfg(unix)]
-                                    {
-                                        use std::os::unix::fs::PermissionsExt;
-                                        let _ = std::fs::set_permissions(
-                                            &canon,
-                                            std::fs::Permissions::from_mode(0o600),
-                                        );
-                                    }
+                            if let Ok(canon) = std::fs::canonicalize(kp) {
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::PermissionsExt;
+                                    let _ = std::fs::set_permissions(
+                                        &canon,
+                                        std::fs::Permissions::from_mode(0o600),
+                                    );
+                                }
+                                if !kp.starts_with("/etc/letsencrypt/live/")
+                                    && std::fs::symlink_metadata(kp)
+                                        .map(|m| m.file_type().is_symlink())
+                                        .unwrap_or(false)
+                                {
                                     let _ = writeln!(out, "key_path = \"{}\"", canon.display());
                                     changed = true;
                                     continue;

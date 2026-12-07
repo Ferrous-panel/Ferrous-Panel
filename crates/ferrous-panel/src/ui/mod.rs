@@ -163,7 +163,12 @@ async fn serve_favicon(req: HttpRequest) -> HttpResponse {
 }
 
 fn serve_static_js(req: &HttpRequest, body: &'static str, hash: u64) -> HttpResponse {
-    let etag = format!("\"fp-ui-{}-{:016x}\"", env!("CARGO_PKG_VERSION"), hash);
+    let combined_hash = hash ^ UI_BUNDLE_HASH.rotate_left(5);
+    let etag = format!(
+        "\"fp-ui-{}-{:016x}\"",
+        env!("CARGO_PKG_VERSION"),
+        combined_hash
+    );
     let asset_tag = ui_bundle_version_tag();
     let cache_control = if has_matching_version_query(req, &asset_tag) {
         ASSET_CACHE_IMMUTABLE

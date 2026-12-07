@@ -280,7 +280,18 @@ pub async fn dispatch_request(
     }
 
     // 2. HTTPS redirection (explicit handler OR [ssl] redirect_https = true).
-    if !is_tls {
+    // Skip redirect when an edge proxy (e.g. Cloudflare Flexible SSL / TLS LB) already terminated HTTPS.
+    let edge_already_https = req
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("https"))
+        || req
+            .headers()
+            .get("cf-visitor")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.to_ascii_lowercase().contains("\"https\""));
+    if !is_tls && !edge_already_https {
         let redirect_code = match &site.handler {
             SiteHandler::RedirectHttps { status_code } => Some(*status_code),
             _ if site.ssl_enabled && site.redirect_https => Some(301),
@@ -1747,8 +1758,12 @@ async fn handle_php_fpm(
 
     let mut body_cursor = Cursor::new(collected.as_ref());
     let fcgi_client = FastcgiClient::new(unix_stream);
+    let fcgi_timeout = bundle
+        .master
+        .request_timeout
+        .max(std::time::Duration::from_secs(300));
     let fcgi_res = match tokio::time::timeout(
-        bundle.master.request_timeout,
+        fcgi_timeout,
         fcgi_client.execute_once(FastcgiRequest::new(params, &mut body_cursor)),
     )
     .await

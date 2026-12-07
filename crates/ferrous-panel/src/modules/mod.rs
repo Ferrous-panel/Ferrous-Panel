@@ -326,7 +326,16 @@ impl ModuleStore {
         let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO managed_databases (id, name, engine, host, port, username, collation, linked_app_id, linked_app_name, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               engine = excluded.engine,
+               host = excluded.host,
+               port = excluded.port,
+               username = excluded.username,
+               collation = excluded.collation,
+               linked_app_id = excluded.linked_app_id,
+               linked_app_name = excluded.linked_app_name",
             params![
                 meta.id,
                 meta.name,

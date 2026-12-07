@@ -125,6 +125,10 @@ fn render_php_ini(inst: &PhpVersionInstance) -> String {
 }
 
 fn render_fpm_pool(inst: &PhpVersionInstance) -> String {
+    let max_c = inst.max_children.clamp(2, 512);
+    let min_spare = 2u32.min(max_c / 2).max(1);
+    let max_spare = (max_c / 2).clamp(min_spare, 16).min(max_c);
+    let start = (max_c / 4).clamp(min_spare, max_spare);
     format!(
         "; Managed by FerrousPanel — PHP {} FPM www.conf\n\
          [www]\n\
@@ -135,10 +139,10 @@ fn render_fpm_pool(inst: &PhpVersionInstance) -> String {
          listen.group = www-data\n\
          pm = dynamic\n\
          pm.max_children = {}\n\
-         pm.start_servers = 4\n\
-         pm.min_spare_servers = 2\n\
-         pm.max_spare_servers = 8\n",
-        inst.version, inst.fpm_socket, inst.max_children
+         pm.start_servers = {}\n\
+         pm.min_spare_servers = {}\n\
+         pm.max_spare_servers = {}\n",
+        inst.version, inst.fpm_socket, max_c, start, min_spare, max_spare
     )
 }
 

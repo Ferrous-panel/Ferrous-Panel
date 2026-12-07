@@ -865,7 +865,20 @@ pub async fn ensure_myphpadmin_sso_mysql_account(
             let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
         }
     }
-    let _ = atomic_write_file(key_path, sso_pw.as_bytes(), 0o644);
+    let _ = atomic_write_file(key_path, sso_pw.as_bytes(), 0o640);
+    #[cfg(unix)]
+    if let Ok(groups) = std::fs::read_to_string("/etc/group") {
+        for line in groups.lines() {
+            if let Some(rest) = line.strip_prefix("www-data:") {
+                if let Some(gid_str) = rest.split(':').nth(1) {
+                    if let Ok(gid) = gid_str.trim().parse::<u32>() {
+                        let _ = std::os::unix::fs::chown(key_path, None, Some(gid));
+                    }
+                }
+                break;
+            }
+        }
+    }
     if let Some(legacy_parent) = legacy_path.parent() {
         let _ = std::fs::create_dir_all(legacy_parent);
     }

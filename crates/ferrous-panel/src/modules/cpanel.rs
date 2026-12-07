@@ -538,7 +538,10 @@ pub async fn create_backup(
     let archive_str = archive_path.as_path().display().to_string();
 
     let db_label = database_included_raw.trim();
-    let include_db = !db_label.is_empty() && !db_label.contains("Không đính kèm");
+    let include_db = !db_label.is_empty()
+        && !db_label.contains("Không đính kèm")
+        && !db_label.to_ascii_lowercase().contains("no database")
+        && !db_label.eq_ignore_ascii_case("none");
     let staging_dir = std::env::temp_dir().join(format!(
         "ferrous-bk-db-{}-{}",
         std::process::id(),
@@ -766,6 +769,46 @@ pub async fn restore_backup(
             exit_code: extract.exit_code,
             stderr: extract.stderr,
         });
+    }
+
+    // Never leave `database.sql` publicly downloadable inside webroot; import it into linked DB first!
+    let extracted_sql_path = target_dir.as_path().join("database.sql");
+    if extracted_sql_path.is_file() {
+        if let Ok(sql_text) = std::fs::read_to_string(&extracted_sql_path) {
+            let _ = std::fs::remove_file(&extracted_sql_path);
+            let db_raw = item
+                .database_included
+                .rsplit('·')
+                .next()
+                .unwrap_or(&item.database_included)
+                .trim();
+            if let Ok(dbs) = store.list_databases() {
+                if let Some(db_meta) = dbs
+                    .into_iter()
+                    .find(|d| d.name.eq_ignore_ascii_case(db_raw))
+                {
+                    let _ = crate::modules::databases::import_database_sql(
+                        store,
+                        executor,
+                        &db_meta.id,
+                        &sql_text,
+                    )
+                    .await;
+                }
+            }
+        } else {
+            let _ = std::fs::remove_file(&extracted_sql_path);
+        }
+    }
+
+    if config.is_production() && executor.is_binary_available(AllowedBinary::Chown) {
+        let _ = executor
+            .run(
+                AllowedBinary::Chown,
+                &["-R", "www-data:www-data", "--", &target_str],
+                BACKUP_TIMEOUT,
+            )
+            .await;
     }
 
     list_backups_verified(store, config)

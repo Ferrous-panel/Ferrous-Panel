@@ -14,6 +14,7 @@ export const state = window.__FP_STATE__ || (window.__FP_STATE__ = {
   token: sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY) || '',
   user: null,
   route: 'overview',
+  renderedRoute: null,
   mobileNavOpen: false,
   activeJobPoll: null,
   telemetryHistory: [],
@@ -89,10 +90,18 @@ export function statusClass(status) {
   return 'st-muted';
 }
 
+export function badgeClass(status) {
+  const st = statusClass(status);
+  if (st === 'st-ok') return 'badge badge-ok';
+  if (st === 'st-warn') return 'badge badge-warn';
+  if (st === 'st-err') return 'badge badge-err';
+  return 'badge badge-muted';
+}
+
 export async function loadCapabilities(force = false) {
   if (state.capabilities && !force) return state.capabilities;
   try {
-    state.capabilities = await api('GET', '/api/capabilities');
+    state.capabilities = await api('GET', '/api/capabilities', undefined, { noCache: force });
   } catch (_) {
     state.capabilities = null;
   }
@@ -108,6 +117,7 @@ export const CAP_SOFTWARE_PKG_MAP = {
   mariadb: { pkgIds: ['pkg-mariadb'], label: 'Cài MariaDB (1-Click)' },
   postgresql: { pkgIds: ['pkg-postgresql'], label: 'Cài PostgreSQL (1-Click)' },
   certbot: { pkgIds: ['pkg-certbot'], label: 'Cài Certbot (1-Click)' },
+  ssl_certbot: { pkgIds: ['pkg-certbot'], label: 'Cài Certbot (1-Click)' },
   nginx: { pkgIds: ['pkg-nginx'], label: 'Cài Nginx (1-Click)' },
 };
 
@@ -153,7 +163,7 @@ export function capBannerHtml(ids) {
           <strong>${esc(c.label || c.name || c.id)}</strong>
           <div class="row" style="gap:8px">
             ${installMeta ? `<button type="button" class="btn btn-sm btn-primary" data-cap-install="${esc(c.id)}">${esc(installMeta.label)}</button>` : ''}
-            <span class="${statusClass(c.status)}">${esc(String(c.status || '').toUpperCase())}</span>
+            <span class="${badgeClass(c.status)}">${esc(String(c.status || '').toUpperCase())}</span>
           </div>
         </div>
         <div>${esc(c.reason || 'Tính năng chưa sẵn sàng trên máy chủ này.')}</div>
@@ -174,21 +184,14 @@ export function capDisabledAttr(id) {
 export async function withBusy(btn, fn) {
   if (!btn) return fn();
   if (btn.disabled) return;
-  const origText = btn.textContent;
   btn.disabled = true;
   btn.dataset.busy = '1';
-  if (origText && origText.length < 32) {
-    btn.textContent = 'Đang xử lý…';
-  }
   try {
     return await fn();
   } finally {
     btn.dataset.busy = '';
     if (document.body.contains(btn)) {
       btn.disabled = false;
-      if (origText && origText.length < 32) {
-        btn.textContent = origText;
-      }
     }
   }
 }
@@ -252,34 +255,174 @@ function formatHttpError(status, contentType, text, data) {
 export function toast(message, kind = 'ok') {
   const root = document.getElementById('toast-root');
   if (!root) return;
-  while (root.children.length >= 3) {
+  while (root.children.length >= 4) {
     root.firstElementChild?.remove();
   }
   const raw = translateString(String(message ?? '').trim());
-  const display = raw.length > 320 ? `${raw.slice(0, 320)}…` : raw;
+  const display = raw.length > 340 ? `${raw.slice(0, 340)}…` : raw;
+  const variant = kind === 'err' ? 'err' : (kind === 'warn' ? 'warn' : 'ok');
   const el = document.createElement('div');
-  el.className = `toast ${kind === 'err' ? 'err' : 'ok'}`;
-  el.setAttribute('role', kind === 'err' ? 'alert' : 'status');
+  el.className = `toast ${variant}`;
+  el.setAttribute('role', variant === 'err' ? 'alert' : 'status');
   el.innerHTML = `<div class="toast-msg">${esc(display)}</div><button type="button" class="toast-close" aria-label="${esc(t('Đóng thông báo', 'Dismiss'))}">×</button>`;
+  const ttlMs = variant === 'err' ? 7800 : (variant === 'warn' ? 6200 : 4600);
+  let timerId = null;
   const removeToast = () => {
+    if (timerId) clearTimeout(timerId);
     el.remove();
   };
+  const armTimer = (ms) => {
+    if (timerId) clearTimeout(timerId);
+    timerId = setTimeout(removeToast, ms);
+  };
   el.querySelector('.toast-close')?.addEventListener('click', removeToast);
+  el.addEventListener('mouseenter', () => {
+    if (timerId) clearTimeout(timerId);
+  });
+  el.addEventListener('mouseleave', () => armTimer(2400));
   root.appendChild(el);
-  setTimeout(removeToast, kind === 'err' ? 7500 : 4800);
+  armTimer(ttlMs);
 }
 
-export function closeModal() {
-  const root = document.getElementById('modal-root');
+let activeModalCleanup = null;
+let activeModalBeforeClose = null;
+let activePopoverCleanup = null;
+
+export function closeActionMenu() {
+  if (typeof activePopoverCleanup === 'function') {
+    const fn = activePopoverCleanup;
+    activePopoverCleanup = null;
+    try { fn(); } catch (_) {}
+  }
+  const root = document.getElementById('popover-root');
   if (root) root.innerHTML = '';
 }
 
-export function openModal(title, bodyHtml, { large = false, onMount } = {}) {
+export function openActionMenu(anchorBtn, items = []) {
+  closeActionMenu();
+  const root = document.getElementById('popover-root');
+  if (!root || !anchorBtn) return;
+
+  const validItems = (Array.isArray(items) ? items : []).filter(Boolean);
+  if (!validItems.length) return;
+
+  const menuEl = document.createElement('div');
+  menuEl.className = 'action-menu-popover';
+  menuEl.setAttribute('role', 'menu');
+  menuEl.innerHTML = validItems
+    .map((it, idx) => {
+      if (it.sep) return '<div class="action-menu-sep" role="separator"></div>';
+      return `<button type="button" class="action-menu-item ${it.danger ? 'danger' : ''}" role="menuitem" data-menu-idx="${idx}" ${it.disabled ? 'disabled' : ''}>
+        <span>${esc(translateString(it.label || ''))}</span>
+        ${it.hint ? `<span class="meta-line mono" style="font-size:11px">${esc(it.hint)}</span>` : ''}
+      </button>`;
+    })
+    .join('');
+
+  root.appendChild(menuEl);
+  if (isEn()) translateDomSubtree(menuEl);
+
+  const anchorRect = anchorBtn.getBoundingClientRect();
+  const menuRect = menuEl.getBoundingClientRect();
+  const pad = 10;
+  let left = anchorRect.right - menuRect.width;
+  if (left < pad) left = pad;
+  if (left + menuRect.width > window.innerWidth - pad) {
+    left = Math.max(pad, window.innerWidth - menuRect.width - pad);
+  }
+  let top = anchorRect.bottom + 6;
+  if (top + menuRect.height > window.innerHeight - pad && anchorRect.top - menuRect.height - 6 >= pad) {
+    top = anchorRect.top - menuRect.height - 6;
+  }
+  menuEl.style.left = `${Math.round(left)}px`;
+  menuEl.style.top = `${Math.round(top)}px`;
+
+  menuEl.querySelectorAll('[data-menu-idx]').forEach((btnEl) => {
+    btnEl.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const item = validItems[Number(btnEl.dataset.menuIdx)];
+      closeActionMenu();
+      if (item && typeof item.onClick === 'function') {
+        item.onClick();
+      }
+    });
+  });
+
+  const onOutsidePointer = (ev) => {
+    if (!menuEl.contains(ev.target) && !anchorBtn.contains(ev.target)) {
+      closeActionMenu();
+    }
+  };
+  const onDismissViewport = () => closeActionMenu();
+
+  setTimeout(() => {
+    document.addEventListener('pointerdown', onOutsidePointer, true);
+    window.addEventListener('resize', onDismissViewport);
+    window.addEventListener('scroll', onDismissViewport, true);
+  }, 0);
+
+  activePopoverCleanup = () => {
+    document.removeEventListener('pointerdown', onOutsidePointer, true);
+    window.removeEventListener('resize', onDismissViewport);
+    window.removeEventListener('scroll', onDismissViewport, true);
+  };
+}
+
+export function closeConfirm() {
+  const root = document.getElementById('confirm-root');
+  if (root) root.innerHTML = '';
+}
+
+export function closeModal({ force = false } = {}) {
+  const root = document.getElementById('modal-root');
+  if (!root || !root.innerHTML) return true;
+  if (!force) {
+    const bodyEl = document.getElementById('fp-modal-body');
+    const isDirty =
+      bodyEl?.dataset?.dirty === '1' ||
+      (typeof activeModalBeforeClose === 'function' && activeModalBeforeClose() === false);
+    if (isDirty) {
+      confirmAction(
+        t('Hủy thay đổi chưa lưu?', 'Discard unsaved changes?'),
+        t(
+          'Bạn có nội dung chỉnh sửa chưa lưu. Đóng hộp thoại và hủy các thay đổi này?',
+          'You have unsaved changes in this editor. Close dialog and discard them?',
+        ),
+        () => {
+          closeModal({ force: true });
+        },
+        true,
+      );
+      return false;
+    }
+  }
+  closeActionMenu();
+  if (typeof activeModalCleanup === 'function') {
+    const fn = activeModalCleanup;
+    activeModalCleanup = null;
+    try { fn(); } catch (_) {}
+  }
+  activeModalBeforeClose = null;
+  root.innerHTML = '';
+  return true;
+}
+
+export function openModal(title, bodyHtml, { large = false, small = false, onMount, onClose, beforeClose } = {}) {
   const root = document.getElementById('modal-root');
   if (!root) return;
+  closeActionMenu();
+  if (typeof activeModalCleanup === 'function') {
+    const prevCleanup = activeModalCleanup;
+    activeModalCleanup = null;
+    try { prevCleanup(); } catch (_) {}
+  }
+  activeModalCleanup = typeof onClose === 'function' ? onClose : null;
+  activeModalBeforeClose = typeof beforeClose === 'function' ? beforeClose : null;
+
+  const sizeCls = large ? 'modal-lg' : (small ? 'modal-sm' : '');
   root.innerHTML = `
     <div class="backdrop" id="fp-modal-backdrop">
-      <div class="modal ${large ? 'modal-lg' : ''}" role="dialog" aria-modal="true">
+      <div class="modal ${sizeCls}" role="dialog" aria-modal="true">
         <div class="modal-head">
           <h3 class="modal-title">${esc(translateString(title))}</h3>
           <button type="button" class="btn btn-sm" id="fp-modal-close">${esc(t('Đóng', 'Close'))}</button>
@@ -291,7 +434,7 @@ export function openModal(title, bodyHtml, { large = false, onMount } = {}) {
   if (isEn()) translateDomSubtree(root);
   const backdrop = document.getElementById('fp-modal-backdrop');
   const closeBtn = document.getElementById('fp-modal-close');
-  closeBtn?.addEventListener('click', closeModal);
+  closeBtn?.addEventListener('click', () => closeModal());
   backdrop?.addEventListener('click', (e) => {
     if (e.target === backdrop) closeModal();
   });
@@ -299,23 +442,54 @@ export function openModal(title, bodyHtml, { large = false, onMount } = {}) {
 }
 
 export function confirmAction(title, message, onConfirm, danger = true) {
-  openModal(title, `
-    <p class="page-desc" style="margin-bottom:18px;color:var(--text-secondary)">${esc(translateString(message))}</p>
-    <div class="row" style="justify-content:flex-end">
-      <button type="button" class="btn" id="fp-confirm-cancel">${esc(t('Hủy', 'Cancel'))}</button>
-      <button type="button" class="btn ${danger ? 'btn-danger' : 'btn-primary'}" id="fp-confirm-ok">${esc(t('Xác nhận', 'Confirm'))}</button>
+  const root = document.getElementById('confirm-root') || document.getElementById('modal-root');
+  if (!root) return;
+  closeActionMenu();
+  root.innerHTML = `
+    <div class="confirm-backdrop" id="fp-confirm-backdrop">
+      <div class="modal modal-sm" role="alertdialog" aria-modal="true">
+        <div class="modal-head">
+          <h3 class="modal-title">${esc(translateString(title))}</h3>
+          <button type="button" class="btn btn-sm" id="fp-confirm-x">${esc(t('Đóng', 'Close'))}</button>
+        </div>
+        <div id="fp-confirm-body">
+          <p class="page-desc" style="margin-bottom:18px;color:var(--text-secondary)">${esc(translateString(message))}</p>
+          <div class="row" style="justify-content:flex-end;gap:8px">
+            <button type="button" class="btn" id="fp-confirm-cancel">${esc(t('Hủy', 'Cancel'))}</button>
+            <button type="button" class="btn ${danger ? 'btn-danger' : 'btn-primary'}" id="fp-confirm-ok">${esc(t('Xác nhận', 'Confirm'))}</button>
+          </div>
+        </div>
+      </div>
     </div>
-  `, {
-    onMount(body) {
-      body.querySelector('#fp-confirm-cancel')?.addEventListener('click', closeModal);
-      body.querySelector('#fp-confirm-ok')?.addEventListener('click', async () => {
-        const okBtn = body.querySelector('#fp-confirm-ok');
-        if (okBtn) okBtn.disabled = true;
-        closeModal();
-        await onConfirm();
-      });
-    },
+  `;
+  if (isEn()) translateDomSubtree(root);
+  const backdrop = root.querySelector('#fp-confirm-backdrop');
+  const cancelBtn = root.querySelector('#fp-confirm-cancel');
+  const xBtn = root.querySelector('#fp-confirm-x');
+  const okBtn = root.querySelector('#fp-confirm-ok');
+  let busy = false;
+  const safeDismiss = () => {
+    if (!busy) closeConfirm();
+  };
+  cancelBtn?.addEventListener('click', safeDismiss);
+  xBtn?.addEventListener('click', safeDismiss);
+  backdrop?.addEventListener('click', (e) => {
+    if (e.target === backdrop) safeDismiss();
   });
+  okBtn?.addEventListener('click', () =>
+    withBusy(okBtn, async () => {
+      busy = true;
+      if (cancelBtn) cancelBtn.disabled = true;
+      if (xBtn) xBtn.disabled = true;
+      try {
+        await onConfirm();
+      } finally {
+        busy = false;
+        closeConfirm();
+      }
+    }),
+  );
+  setTimeout(() => okBtn?.focus(), 20);
 }
 
 export function closeJobDrawer() {
@@ -335,16 +509,17 @@ export async function openJobDrawer(jobId) {
       <div class="drawer" role="dialog" aria-modal="true">
         <div class="row-between">
           <div>
-            <h3 class="modal-title" id="job-drawer-title">Tác vụ nền</h3>
+            <h3 class="modal-title" id="job-drawer-title">${esc(t('Tác vụ nền', 'Background Job'))}</h3>
             <div class="meta-line mono" id="job-drawer-meta">${esc(jobId)}</div>
           </div>
-          <button type="button" class="btn btn-sm" id="job-drawer-close">Đóng</button>
+          <button type="button" class="btn btn-sm" id="job-drawer-close">${esc(t('Đóng', 'Close'))}</button>
         </div>
         <div class="bar-track"><div class="bar-fill" id="job-drawer-bar" style="width:10%"></div></div>
-        <pre class="terminal-box" id="job-drawer-log" style="flex:1;max-height:none">Đang kết nối luồng log thời gian thực…</pre>
+        <pre class="terminal-box" id="job-drawer-log" style="flex:1;max-height:none">${esc(t('Đang kết nối luồng log thời gian thực…', 'Connecting to real-time log stream…'))}</pre>
       </div>
     </div>
   `;
+  if (isEn()) translateDomSubtree(root);
   document.getElementById('job-drawer-close')?.addEventListener('click', closeJobDrawer);
   document.getElementById('fp-drawer-backdrop')?.addEventListener('click', (e) => {
     if (e.target.id === 'fp-drawer-backdrop') closeJobDrawer();
@@ -404,7 +579,9 @@ function isCacheableGetPath(path, responseType, noCache) {
     path.includes('download=1') ||
     path.includes('refresh=1') ||
     path.startsWith('/api/auth/') ||
-    path.startsWith('/api/files')
+    path.startsWith('/api/files') ||
+    path.startsWith('/api/telemetry') ||
+    path.startsWith('/api/sysops')
   ) {
     return false;
   }
@@ -618,12 +795,38 @@ function applyTheme(theme) {
   localStorage.setItem(THEME_KEY, isDark ? 'dark' : 'light');
 }
 
+const ICON_SUN = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
+const ICON_MOON = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+const ICON_SEARCH = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>';
+const ICON_REFRESH = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>';
+
+const NAV_ICONS = {
+  overview: '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>',
+  apps: '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a14.5 14.5 0 0 0 0 18 14.5 14.5 0 0 0 0-18z"/></svg>',
+  files: '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+  databases: '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3"/></svg>',
+  webserver: '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01"/></svg>',
+  software: '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m16.5 9.4-9-5.19M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><path d="M3.27 6.96 12 12.01l8.73-5.05M12 22.08V12"/></svg>',
+  cpanel: '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+  mail: '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>',
+  edge: '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>',
+  sysops: '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>',
+  security: '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>',
+  optimizer: '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>',
+  ssh: '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
+  settings: '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
+};
+
 function toggleTheme() {
   const next = document.documentElement.classList.contains('dark') ? 'light' : 'dark';
   applyTheme(next);
   const label = next === 'dark' ? t('Giao diện sáng', 'Light Theme') : t('Giao diện tối', 'Dark Theme');
   const btn = document.getElementById('theme-toggle-btn');
-  if (btn) btn.textContent = label;
+  if (btn) {
+    btn.innerHTML = next === 'dark' ? ICON_SUN : ICON_MOON;
+    btn.setAttribute('title', label);
+    btn.setAttribute('aria-label', label);
+  }
   const mobBtn = document.getElementById('sidebar-theme-btn');
   if (mobBtn) mobBtn.textContent = label;
 }
@@ -631,8 +834,15 @@ function toggleTheme() {
 export function toggleLanguage() {
   const next = getLang() === 'en' ? 'vi' : 'en';
   setLang(next);
+  closeActionMenu();
   if (state.user) {
     renderShell();
+    if (next === 'en') {
+      ['modal-root', 'drawer-root', 'confirm-root'].forEach((rid) => {
+        const el = document.getElementById(rid);
+        if (el && el.innerHTML) translateDomSubtree(el);
+      });
+    }
   } else {
     renderLogin();
   }
@@ -676,6 +886,7 @@ const ROUTE_TITLES = Object.fromEntries(
 
 export function navigate(routeId) {
   if (!ROUTE_TITLES[routeId]) routeId = 'overview';
+  closeActionMenu();
   state.route = routeId;
   state.mobileNavOpen = false;
   if (window.location.hash !== `#${routeId}`) {
@@ -707,7 +918,7 @@ function updateShellChrome() {
 
 function renderSkeleton(container) {
   container.innerHTML = `
-    <div style="display:flex;flex-direction:column;gap:16px" aria-busy="true" aria-label="Đang tải dữ liệu">
+    <div style="display:flex;flex-direction:column;gap:16px" aria-busy="true" aria-label="${esc(t('Đang tải dữ liệu', 'Loading data'))}">
       <div style="display:flex;flex-direction:column;gap:8px">
         <div class="skel skel-title"></div>
         <div class="skel skel-sub"></div>
@@ -724,9 +935,16 @@ function renderSkeleton(container) {
 }
 
 export function openQuickJump() {
-  const allItems = NAV_GROUPS.flatMap((g) => g.items.map((it) => ({ ...it, group: g.label })));
+  const allItems = NAV_GROUPS.flatMap((g) =>
+    g.items.map((it) => ({
+      ...it,
+      group: g.label,
+      displayLabel: translateString(it.label),
+      displayGroup: translateString(g.label),
+    })),
+  );
   openModal('Chuyển nhanh phân hệ (Ctrl+K)', `
-    <input class="input" id="cmdk-input" placeholder="Gõ tên phân hệ (Website, SQL, PHP, Mail, Security, Edge…)" autocomplete="off" />
+    <input class="input" id="cmdk-input" placeholder="${esc(t('Gõ tên phân hệ (Website, FPSql, PHP, Mail, Security, Edge…)', 'Type module name (Websites, FPSql, PHP, Mail, Security, Edge…)'))}" autocomplete="off" />
     <div class="cmdk-list" id="cmdk-list"></div>
   `, {
     onMount(body) {
@@ -738,19 +956,26 @@ export function openQuickJump() {
       function drawList() {
         const q = (input?.value || '').trim().toLowerCase();
         filtered = q
-          ? allItems.filter((it) => it.label.toLowerCase().includes(q) || it.id.includes(q) || it.group.toLowerCase().includes(q))
+          ? allItems.filter(
+              (it) =>
+                it.label.toLowerCase().includes(q) ||
+                it.displayLabel.toLowerCase().includes(q) ||
+                it.id.includes(q) ||
+                it.group.toLowerCase().includes(q) ||
+                it.displayGroup.toLowerCase().includes(q),
+            )
           : allItems;
         if (selectedIdx >= filtered.length) selectedIdx = 0;
         listEl.innerHTML = filtered.length
           ? filtered.map((it, idx) => `
               <button type="button" class="cmdk-item ${idx === selectedIdx ? 'active' : ''}" data-cmdk-route="${esc(it.id)}">
-                <span><strong>${esc(it.label)}</strong></span>
-                <span class="cmdk-group">${esc(it.group)}</span>
+                <span class="row" style="gap:9px">${NAV_ICONS[it.id] || ''}<strong>${esc(it.displayLabel)}</strong></span>
+                <span class="cmdk-group">${esc(it.displayGroup)}</span>
               </button>`).join('')
-          : '<div class="empty-state" style="padding:16px">Không tìm thấy phân hệ phù hợp.</div>';
+          : `<div class="empty-state" style="padding:16px">${esc(t('Không tìm thấy phân hệ phù hợp.', 'No matching module found.'))}</div>`;
         listEl.querySelectorAll('[data-cmdk-route]').forEach((b) => {
           b.addEventListener('click', () => {
-            closeModal();
+            closeModal({ force: true });
             navigate(b.dataset.cmdkRoute);
           });
         });
@@ -766,7 +991,7 @@ export function openQuickJump() {
           if (filtered.length) { selectedIdx = (selectedIdx - 1 + filtered.length) % filtered.length; drawList(); }
         } else if (e.key === 'Enter' && filtered[selectedIdx]) {
           e.preventDefault();
-          closeModal();
+          closeModal({ force: true });
           navigate(filtered[selectedIdx].id);
         }
       });
@@ -776,8 +1001,12 @@ export function openQuickJump() {
   });
 }
 
-export async function renderCurrentView(forceCaps = false) {
+export async function renderCurrentView(forceRefresh = false) {
   clearRefreshTimer();
+  closeActionMenu();
+  if (forceRefresh) {
+    invalidateApiCache();
+  }
   if (state.viewAbortController) {
     state.viewAbortController.abort('route-change');
   }
@@ -786,13 +1015,20 @@ export async function renderCurrentView(forceCaps = false) {
   const routeAtStart = state.route;
 
   const container = document.getElementById('view-container');
+  const progressEl = document.getElementById('topbar-progress');
   if (!container) return;
+
+  if (progressEl) progressEl.classList.add('active');
+  const switchingRoute = state.renderedRoute && state.renderedRoute !== routeAtStart;
   if (!visitedRoutes.has(routeAtStart) || !container.children.length) {
     renderSkeleton(container);
+    container.classList.remove('view-loading');
+  } else if (switchingRoute) {
+    container.classList.add('view-loading');
   }
 
   try {
-    await loadCapabilities(forceCaps);
+    await loadCapabilities(forceRefresh);
     if (!isActiveRender(seq, routeAtStart)) return;
 
     switch (routeAtStart) {
@@ -843,6 +1079,7 @@ export async function renderCurrentView(forceCaps = false) {
     }
     if (isActiveRender(seq, routeAtStart)) {
       visitedRoutes.add(routeAtStart);
+      state.renderedRoute = routeAtStart;
     }
   } catch (err) {
     if (!isActiveRender(seq, routeAtStart)) return;
@@ -850,18 +1087,28 @@ export async function renderCurrentView(forceCaps = false) {
     if (err.message !== 'Unauthorized') {
       container.innerHTML = `
         <div class="surface">
-          <div class="alert-err">Không thể tải phân hệ: ${esc(err.message)}</div>
-          <button type="button" class="btn" id="retry-view-btn">Thử tải lại</button>
+          <div class="alert-err">${esc(t('Không thể tải phân hệ:', 'Failed to load module:'))} ${esc(err.message)}</div>
+          <button type="button" class="btn" id="retry-view-btn">${esc(t('Thử tải lại', 'Retry'))}</button>
         </div>
       `;
       document.getElementById('retry-view-btn')?.addEventListener('click', () => renderCurrentView(true));
+    }
+  } finally {
+    if (isActiveRender(seq, routeAtStart)) {
+      container.classList.remove('view-loading');
+      if (progressEl) progressEl.classList.remove('active');
     }
   }
 }
 
 export async function handleLogout() {
   clearRefreshTimer();
+  closeActionMenu();
+  closeConfirm();
+  closeModal({ force: true });
+  closeJobDrawer();
   state.renderSeq += 1;
+  state.renderedRoute = null;
   if (state.viewAbortController) {
     state.viewAbortController.abort('logout');
     state.viewAbortController = null;
@@ -883,9 +1130,11 @@ export async function handleLogout() {
 function renderShell() {
   const root = document.getElementById('app');
   if (!root) return;
+  state.renderedRoute = null;
   const isDark = document.documentElement.classList.contains('dark');
   const langBtnLabel = isEn() ? 'VI · Tiếng Việt' : 'EN · English';
   const langCompactLabel = isEn() ? 'VI' : 'EN';
+  const themeLabel = isDark ? t('Giao diện sáng', 'Light Theme') : t('Giao diện tối', 'Dark Theme');
   const navHtml = NAV_GROUPS.map(
     (g) => `
       <div>
@@ -894,7 +1143,10 @@ function renderShell() {
           ${g.items
             .map(
               (it) => `<button type="button" class="nav-btn ${state.route === it.id ? 'active' : ''}" data-route="${esc(it.id)}">
-                <span>${esc(translateString(it.label))}</span>
+                <span class="nav-btn-main">
+                  ${NAV_ICONS[it.id] || ''}
+                  <span>${esc(translateString(it.label))}</span>
+                </span>
               </button>`,
             )
             .join('')}
@@ -918,7 +1170,7 @@ function renderShell() {
           <div class="sidebar-mobile-actions">
             <a class="btn btn-sm" href="/FPDatabase/${state.token ? `?fp_sso=${encodeURIComponent(state.token)}` : ''}" target="_blank" rel="noopener">FPSql &amp; Database</a>
             <button type="button" class="btn btn-sm" id="sidebar-lang-btn">${esc(langBtnLabel)}</button>
-            <button type="button" class="btn btn-sm" id="sidebar-theme-btn">${esc(isDark ? t('Giao diện sáng', 'Light Theme') : t('Giao diện tối', 'Dark Theme'))}</button>
+            <button type="button" class="btn btn-sm" id="sidebar-theme-btn">${esc(themeLabel)}</button>
           </div>
           <div class="sidebar-foot-meta">
             <span>${esc(state.user?.username || 'admin')}</span>
@@ -935,6 +1187,7 @@ function renderShell() {
       <div class="sidebar-backdrop" id="fp-sidebar-backdrop"></div>
       <div class="workspace">
         <header class="topbar">
+          <div class="topbar-progress" id="topbar-progress"></div>
           <div class="topbar-left">
             <button type="button" class="menu-toggle" id="mobile-menu-btn" aria-label="${esc(t('Mở menu', 'Open menu'))}">Menu</button>
             <div class="breadcrumb">
@@ -944,11 +1197,16 @@ function renderShell() {
             </div>
           </div>
           <div class="topbar-actions">
-            <button type="button" class="btn btn-sm hide-mobile" id="topbar-cmdk-btn" title="${esc(t('Chuyển nhanh phân hệ', 'Quick Jump'))}">${esc(t('Chuyển nhanh', 'Jump'))} <span class="kbd-hint">Ctrl+K</span></button>
+            <button type="button" class="topbar-search-pill hide-mobile" id="topbar-cmdk-btn" title="${esc(t('Chuyển nhanh phân hệ (Ctrl+K)', 'Quick Jump (Ctrl+K)'))}">
+              ${ICON_SEARCH}
+              <span>${esc(t('Tìm nhanh…', 'Quick Jump…'))}</span>
+              <span class="kbd-hint">Ctrl+K</span>
+            </button>
             <a class="btn btn-sm hide-mobile" href="/FPDatabase/${state.token ? `?fp_sso=${encodeURIComponent(state.token)}` : ''}" target="_blank" rel="noopener">FPSql &amp; Database</a>
-            <button type="button" class="btn btn-sm mono" id="lang-toggle-btn" title="${esc(t('Switch to English', 'Chuyển sang Tiếng Việt'))}">${esc(langCompactLabel)}</button>
-            <button type="button" class="btn btn-sm" id="topbar-refresh-btn">${esc(t('Làm mới', 'Refresh'))}</button>
-            <button type="button" class="btn btn-sm hide-mobile" id="theme-toggle-btn">${esc(isDark ? t('Giao diện sáng', 'Light Theme') : t('Giao diện tối', 'Dark Theme'))}</button>
+            <button type="button" class="icon-btn" id="topbar-refresh-btn" title="${esc(t('Làm mới dữ liệu', 'Refresh view'))}" aria-label="${esc(t('Làm mới', 'Refresh'))}">${ICON_REFRESH}</button>
+            <button type="button" class="icon-btn mono" id="lang-toggle-btn" title="${esc(t('Switch to English', 'Chuyển sang Tiếng Việt'))}">${esc(langCompactLabel)}</button>
+            <button type="button" class="icon-btn hide-mobile" id="theme-toggle-btn" title="${esc(themeLabel)}" aria-label="${esc(themeLabel)}">${isDark ? ICON_SUN : ICON_MOON}</button>
+            <span class="topbar-sep hide-mobile" aria-hidden="true"></span>
             <button type="button" class="btn btn-sm btn-danger" id="topbar-logout-btn">${esc(t('Đăng xuất', 'Sign Out'))}</button>
           </div>
         </header>
@@ -1003,7 +1261,7 @@ function renderLogin(errorMessage = '') {
               <p class="login-sub">VPS Control Plane · ${esc(t('Cổng', 'Port'))} <span class="mono">${esc(port)}</span></p>
             </div>
           </div>
-          <button type="button" class="btn btn-sm mono" id="login-lang-btn">${esc(isEn() ? 'VI' : 'EN')}</button>
+          <button type="button" class="icon-btn mono" id="login-lang-btn" title="${esc(t('Switch to English', 'Chuyển sang Tiếng Việt'))}">${esc(isEn() ? 'VI' : 'EN')}</button>
         </div>
         ${errorMessage ? `<div class="alert-err" id="login-error">${esc(translateString(errorMessage))}</div>` : '<div id="login-error"></div>'}
         <form id="login-form">
@@ -1012,7 +1270,10 @@ function renderLogin(errorMessage = '') {
             <input class="input" id="login-username" name="username" autocomplete="username" placeholder="admin_ferrous" required />
           </div>
           <div class="field">
-            <label for="login-password">${esc(t('Mật khẩu', 'Password'))}</label>
+            <div class="row-between" style="margin-bottom:4px">
+              <label for="login-password" style="margin:0">${esc(t('Mật khẩu', 'Password'))}</label>
+              <button type="button" class="fm-crumb-btn" id="login-pw-toggle" style="font-size:11.5px;padding:1px 6px">${esc(t('Hiện', 'Show'))}</button>
+            </div>
             <input class="input" id="login-password" name="password" type="password" autocomplete="current-password" required />
           </div>
           <div class="field">
@@ -1028,6 +1289,14 @@ function renderLogin(errorMessage = '') {
   `;
 
   document.getElementById('login-lang-btn')?.addEventListener('click', toggleLanguage);
+  const pwInput = document.getElementById('login-password');
+  const pwToggle = document.getElementById('login-pw-toggle');
+  pwToggle?.addEventListener('click', () => {
+    if (!pwInput) return;
+    const isPw = pwInput.type === 'password';
+    pwInput.type = isPw ? 'text' : 'password';
+    pwToggle.textContent = isPw ? t('Ẩn', 'Hide') : t('Hiện', 'Show');
+  });
 
   const form = document.getElementById('login-form');
   form?.addEventListener('submit', async (e) => {
@@ -1038,31 +1307,31 @@ function renderLogin(errorMessage = '') {
     const password = document.getElementById('login-password')?.value || '';
     const rememberMe = Boolean(document.getElementById('login-remember')?.checked);
 
-    if (btn) btn.disabled = true;
     if (errEl) {
       errEl.className = '';
       errEl.textContent = '';
     }
-    try {
-      const res = await api('POST', '/api/auth/login', { username, password, rememberMe });
-      state.token = res.token || '';
-      state.user = res.user || { username, panelPort: port };
-      if (state.token) {
-        if (rememberMe) {
-          localStorage.setItem(TOKEN_KEY, state.token);
-        } else {
-          sessionStorage.setItem(TOKEN_KEY, state.token);
+    await withBusy(btn, async () => {
+      try {
+        const res = await api('POST', '/api/auth/login', { username, password, rememberMe });
+        state.token = res.token || '';
+        state.user = res.user || { username, panelPort: port };
+        if (state.token) {
+          if (rememberMe) {
+            localStorage.setItem(TOKEN_KEY, state.token);
+          } else {
+            sessionStorage.setItem(TOKEN_KEY, state.token);
+          }
+        }
+        toast(t('Đăng nhập thành công.', 'Signed in successfully.'));
+        renderShell();
+      } catch (err) {
+        if (errEl) {
+          errEl.className = 'alert-err';
+          errEl.textContent = translateString(err.message || 'Sai tài khoản hoặc mật khẩu.');
         }
       }
-      toast(t('Đăng nhập thành công.', 'Signed in successfully.'));
-      renderShell();
-    } catch (err) {
-      if (errEl) {
-        errEl.className = 'alert-err';
-        errEl.textContent = translateString(err.message || 'Sai tài khoản hoặc mật khẩu.');
-      }
-      if (btn) btn.disabled = false;
-    }
+    });
   });
 }
 
@@ -1110,6 +1379,7 @@ if (!window.__FP_BOOTSTRAPPED__) {
     if (!state.user) return;
     const h = window.location.hash.replace(/^#/, '');
     if (ROUTE_TITLES[h] && h !== state.route) {
+      closeActionMenu();
       state.route = h;
       updateShellChrome();
       try {
@@ -1130,14 +1400,34 @@ if (!window.__FP_BOOTSTRAPPED__) {
       return;
     }
     if (e.key !== 'Escape') return;
+    const popoverRoot = document.getElementById('popover-root');
+    if (popoverRoot && popoverRoot.innerHTML) {
+      e.preventDefault();
+      closeActionMenu();
+      return;
+    }
+    const confirmRoot = document.getElementById('confirm-root');
+    if (confirmRoot && confirmRoot.innerHTML) {
+      e.preventDefault();
+      closeConfirm();
+      return;
+    }
+    const drawerRoot = document.getElementById('drawer-root');
+    if (drawerRoot && drawerRoot.innerHTML) {
+      e.preventDefault();
+      closeJobDrawer();
+      return;
+    }
+    const modalRoot = document.getElementById('modal-root');
+    if (modalRoot && modalRoot.innerHTML) {
+      e.preventDefault();
+      closeModal();
+      return;
+    }
     if (state.mobileNavOpen) {
       state.mobileNavOpen = false;
       updateShellChrome();
     }
-    const modalRoot = document.getElementById('modal-root');
-    if (modalRoot && modalRoot.innerHTML) closeModal();
-    const drawerRoot = document.getElementById('drawer-root');
-    if (drawerRoot && drawerRoot.innerHTML) closeJobDrawer();
   });
 
   bootstrap();

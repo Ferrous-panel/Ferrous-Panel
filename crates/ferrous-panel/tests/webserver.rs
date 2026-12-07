@@ -485,6 +485,18 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
+    location = /pgadmin {
+        return 301 $scheme://$http_host/pgadmin/;
+    }
+
+    location ^~ /pgadmin/ {
+        proxy_pass http://127.0.0.1:888;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
     index index.html;
     location ~* \\.(?:mjs|js|css|wasm|woff2|woff|svg|webp|avif)$ {
         expires 30d;
@@ -564,6 +576,18 @@ server {
     }
 
     location ^~ /phpmyadmin/ {
+        proxy_pass http://127.0.0.1:888;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location = /pgadmin {
+        return 301 $scheme://$http_host/pgadmin/;
+    }
+
+    location ^~ /pgadmin/ {
         proxy_pass http://127.0.0.1:888;
         proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;

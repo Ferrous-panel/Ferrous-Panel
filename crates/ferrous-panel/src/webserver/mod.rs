@@ -899,7 +899,21 @@ pub fn write_site_htpasswd_file(
             out.push_str(&format!("{user}:{hash}\n"));
         }
     }
-    atomic_write_file(htpasswd_path, out.as_bytes(), 0o640)
+    atomic_write_file(htpasswd_path, out.as_bytes(), 0o640)?;
+    #[cfg(unix)]
+    if let Ok(groups) = std::fs::read_to_string("/etc/group") {
+        for line in groups.lines() {
+            if let Some(rest) = line.strip_prefix("www-data:") {
+                if let Some(gid_str) = rest.split(':').nth(1) {
+                    if let Ok(gid) = gid_str.trim().parse::<u32>() {
+                        let _ = std::os::unix::fs::chown(htpasswd_path, None, Some(gid));
+                    }
+                }
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

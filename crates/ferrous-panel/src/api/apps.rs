@@ -649,18 +649,31 @@ pub async fn renew_ssl(
     Ok(HttpResponse::Ok().json(updated))
 }
 
-/// `DELETE /api/apps/{id}` — stops/disables systemd unit, removes vhost, and deletes metadata.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteAppQuery {
+    #[serde(default)]
+    pub delete_files: bool,
+    #[serde(default)]
+    pub delete_db: bool,
+}
+
+/// `DELETE /api/apps/{id}?deleteFiles=false&deleteDb=false` — stops/disables systemd unit, removes vhost, unlinks/deletes DB, and deletes metadata.
 pub async fn delete_app(
     req: HttpRequest,
     state: web::Data<AppState>,
     path: web::Path<String>,
+    query: Option<web::Query<DeleteAppQuery>>,
 ) -> Result<HttpResponse, PanelError> {
     state.telemetry.record_request();
     let _conn_guard = state.telemetry.connection_guard();
 
     let id = path.into_inner();
-    let remaining = apps_mod::delete_app(
+    let opts = query.map(web::Query::into_inner).unwrap_or_default();
+    let remaining = apps_mod::delete_app_with_options(
         &id,
+        opts.delete_files,
+        opts.delete_db,
         &state.modules,
         &state.config,
         &state.webserver,
@@ -668,9 +681,15 @@ pub async fn delete_app(
     .await?;
 
     let (actor, ip) = actor_and_ip(&req);
-    state
-        .auth_store
-        .append_audit_log(Some(&actor), &ip, "app.delete", &format!("id={id}"))?;
+    state.auth_store.append_audit_log(
+        Some(&actor),
+        &ip,
+        "app.delete",
+        &format!(
+            "id={id} deleteFiles={} deleteDb={}",
+            opts.delete_files, opts.delete_db
+        ),
+    )?;
     Ok(HttpResponse::Ok().json(remaining))
 }
 
