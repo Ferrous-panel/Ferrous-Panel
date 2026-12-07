@@ -1127,6 +1127,10 @@ export async function handleLogout() {
   renderLogin();
 }
 
+function brandMarkSvg(gradId) {
+  return `<svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="${gradId}" x1="10" y1="6" x2="54" y2="58" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FB923C"/><stop offset="100%" stop-color="#EA580C"/></linearGradient></defs><polygon points="32,3 57,17.5 57,46.5 32,61 7,46.5 7,17.5" fill="url(#${gradId})"/><polygon points="32,8 52,19.5 52,44.5 32,56 12,44.5 12,19.5" fill="#0F172A"/><path d="M22 18 H44 L41 24 H28.5 V29.5 H39.5 V35 H28.5 V47 H22 Z" fill="#F8FAFC"/><path d="M34.5 37 H43.5 V43.5 L40 47 H34.5 Z" fill="#F97316"/></svg>`;
+}
+
 function renderShell() {
   const root = document.getElementById('app');
   if (!root) return;
@@ -1160,7 +1164,7 @@ function renderShell() {
       <aside class="sidebar" id="fp-sidebar">
         <div class="sidebar-head">
           <a href="#overview" class="brand-wordmark" id="brand-home">
-            <span class="brand-mark">FP</span>
+            <span class="brand-mark" aria-hidden="true">${brandMarkSvg('fp-nav-grad')}</span>
             <span>FerrousPanel</span>
           </a>
           <button type="button" class="sidebar-close-btn" id="mobile-nav-close" aria-label="${esc(t('Đóng menu', 'Close menu'))}">×</button>
@@ -1255,7 +1259,7 @@ function renderLogin(errorMessage = '') {
       <div class="login-card">
         <div class="login-brand" style="justify-content:space-between">
           <div style="display:flex;align-items:center;gap:12px">
-            <div class="brand-mark">FP</div>
+            <div class="brand-mark" aria-hidden="true">${brandMarkSvg('fp-login-grad')}</div>
             <div>
               <h1 class="login-title">FerrousPanel</h1>
               <p class="login-sub">VPS Control Plane · ${esc(t('Cổng', 'Port'))} <span class="mono">${esc(port)}</span></p>

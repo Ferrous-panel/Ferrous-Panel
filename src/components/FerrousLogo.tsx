@@ -36,48 +36,22 @@ export const FerrousLogo: React.FC<FerrousLogoProps> = ({
       >
         <defs>
           <linearGradient
-            id="ferrous-gear-grad"
-            x1="8"
+            id="fp-react-hex-grad"
+            x1="10"
             y1="6"
-            x2="56"
+            x2="54"
             y2="58"
             gradientUnits="userSpaceOnUse"
           >
             <stop offset="0%" stopColor="#FB923C" />
-            <stop offset="50%" stopColor="#EA580C" />
-            <stop offset="100%" stopColor="#9A3412" />
-          </linearGradient>
-          <linearGradient
-            id="ferrous-core-grad"
-            x1="12"
-            y1="10"
-            x2="52"
-            y2="54"
-            gradientUnits="userSpaceOnUse"
-          >
-            <stop offset="0%" stopColor="#1E293B" />
-            <stop offset="100%" stopColor="#0F172A" />
+            <stop offset="100%" stopColor="#EA580C" />
           </linearGradient>
         </defs>
-        {/* Outer Precision Rust Gear */}
-        <path
-          d="M29 3h6l1.2 4.6a22.5 22.5 0 0 1 5.1 2.1l4.1-2.4 4.2 4.2-2.4 4.1a22.5 22.5 0 0 1 2.1 5.1L54 22v6l-4.6 1.2a22.5 22.5 0 0 1 0 5.6L54 36v6l-4.7 1.3a22.5 22.5 0 0 1-2.1 5.1l2.4 4.1-4.2 4.2-4.1-2.4a22.5 22.5 0 0 1-5.1 2.1L35 61h-6l-1.2-4.6a22.5 22.5 0 0 1-5.1-2.1l-4.1 2.4-4.2-4.2 2.4-4.1a22.5 22.5 0 0 1-2.1-5.1L10 42v-6l4.6-1.2a22.5 22.5 0 0 1 0-5.6L10 28v-6l4.7-1.3a22.5 22.5 0 0 1 2.1-5.1l-2.4-4.1 4.2-4.2 4.1 2.4a22.5 22.5 0 0 1 5.1-2.1L29 3Z"
-          fill="url(#ferrous-gear-grad)"
-        />
-        {/* Hexagonal Server Core Shield */}
-        <polygon
-          points="32,11 49,21 49,43 32,53 15,43 15,21"
-          fill="url(#ferrous-core-grad)"
-          stroke="#F97316"
-          strokeWidth="1.75"
-        />
-        {/* Forged F + Polyglot Node Core */}
-        <path
-          d="M23 22h18v4.5H28v5h10v4.5H28V44h-5V22Z"
-          fill="#F8FAFC"
-        />
-        <path d="M36 36h6v8h-6v-8Z" fill="#F97316" />
-        <circle cx="41" cy="24.25" r="2.25" fill="#FB923C" />
+        {/* Forged Hex-Core Frame & Control Monogram */}
+        <polygon points="32,3 57,17.5 57,46.5 32,61 7,46.5 7,17.5" fill="url(#fp-react-hex-grad)" />
+        <polygon points="32,8 52,19.5 52,44.5 32,56 12,44.5 12,19.5" fill="#0F172A" />
+        <path d="M22 18 H44 L41 24 H28.5 V29.5 H39.5 V35 H28.5 V47 H22 Z" fill="#F8FAFC" />
+        <path d="M34.5 37 H43.5 V43.5 L40 47 H34.5 Z" fill="#F97316" />
       </svg>
       {showWordmark && (
         <span

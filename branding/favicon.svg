@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="fp-fav-grad" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+  </defs>
+  <polygon points="32,2 58,17 58,47 32,62 6,47 6,17" fill="url(#fp-fav-grad)"/>
+  <polygon points="32,8 52,19.5 52,44.5 32,56 12,44.5 12,19.5" fill="#0F172A"/>
+  <path d="M21 17 H45 L42 23.5 H28.5 V29.5 H40 V35.5 H28.5 V48 H21 Z" fill="#F8FAFC"/>
+  <rect x="36" y="36" width="9.5" height="9.5" rx="2.5" fill="#F97316"/>
+</svg>

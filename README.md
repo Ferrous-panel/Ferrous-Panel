@@ -1,7 +1,15 @@
 # FerrousPanel
-<img width="400" height="400" alt="image" src="https://github.com/user-attachments/assets/2893f4dc-5892-47b4-96cc-700e7d997a98" />
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="branding/ferrous-panel-on-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="branding/ferrous-panel-on-light.svg" />
+    <img width="420" alt="FerrousPanel Logo" src="branding/ferrous-panel-on-dark.svg" />
+  </picture>
+</p>
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-orange.svg)](LICENSE)
+[![Brand Guidelines](https://img.shields.io/badge/Brand-FerrousPanel%20%26%20FerrousX-EA580C)](branding/BRAND.md)
 [![Rust: 1.89+](https://img.shields.io/badge/Rust-1.89%2B-dea584.svg)](Cargo.toml)
 [![OS: Ubuntu 22.04 / 24.04 LTS](https://img.shields.io/badge/Ubuntu-22.04%20%7C%2024.04%20LTS-E95420.svg)](install.sh)
 

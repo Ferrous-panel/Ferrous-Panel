@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="fx-core-grad" x1="10" y1="6" x2="54" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+  </defs>
+  <polygon points="32,3 57,17.5 57,46.5 32,61 7,46.5 7,17.5" fill="url(#fx-core-grad)"/>
+  <polygon points="32,8 52,19.5 52,44.5 32,56 12,44.5 12,19.5" fill="#0F172A"/>
+  <path d="M20 19 H27.2 L44 45 H36.8 Z" fill="#F8FAFC"/>
+  <path d="M36.8 19 H44 L27.2 45 H20 Z" fill="#0EA5E9"/>
+  <polygon points="32,27.5 36.5,32 32,36.5 27.5,32" fill="#EA580C"/>
+</svg>

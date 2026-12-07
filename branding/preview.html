@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Ferrous-Panel &amp; FerrousX — Brand Identity Preview</title>
+<style>
+  :root {
+    --bg: #0b1120;
+    --surface: #0f172a;
+    --surface-2: #1e293b;
+    --border: #334155;
+    --text: #f8fafc;
+    --muted: #94a3b8;
+    --accent: #ea580c;
+    --cyan: #0ea5e9;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Plus Jakarta Sans", "Segoe UI", system-ui, sans-serif;
+    padding: 32px 24px 64px;
+    line-height: 1.5;
+  }
+  .wrap { max-width: 1180px; margin: 0 auto; display: flex; flex-direction: column; gap: 28px; }
+  h1, h2, h3 { margin: 0; letter-spacing: -0.02em; }
+  h1 { font-size: 26px; }
+  h2 { font-size: 18px; margin-bottom: 14px; color: #f8fafc; }
+  .sub { color: var(--muted); font-size: 14px; margin-top: 4px; }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 22px 24px;
+  }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 18px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+  .stage {
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 24px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    min-height: 140px;
+  }
+  .stage.dark { background: #0f172a; color: #f8fafc; }
+  .stage.light { background: #ffffff; color: #0f172a; }
+  .stage.checker {
+    background-color: #182235;
+    background-image: linear-gradient(45deg, #1f2b42 25%, transparent 25%), linear-gradient(-45deg, #1f2b42 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #1f2b42 75%), linear-gradient(-45deg, transparent 75%, #1f2b42 75%);
+    background-size: 20px 20px;
+    background-position: 0 0, 0 10px, 10px -10px, -10px 0px;
+  }
+  .label { font-size: 12px; font-family: ui-monospace, monospace; color: var(--muted); }
+  .pill {
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    background: rgba(234, 88, 12, 0.16);
+    color: #fb923c;
+    border: 1px solid rgba(234, 88, 12, 0.35);
+    margin-bottom: 10px;
+  }
+  .pill.alt {
+    background: rgba(148, 163, 184, 0.14);
+    color: #cbd5e1;
+    border-color: rgba(148, 163, 184, 0.3);
+  }
+  .pill.wcag {
+    background: rgba(34, 197, 94, 0.14);
+    color: #4ade80;
+    border-color: rgba(34, 197, 94, 0.32);
+    margin-bottom: 0;
+  }
+  .sizes-row {
+    display: flex;
+    align-items: flex-end;
+    gap: 28px;
+    flex-wrap: wrap;
+    padding: 20px;
+    background: #0f172a;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+  }
+  .size-item { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+  .clearspace-box {
+    border: 1px dashed rgba(251, 146, 60, 0.6);
+    padding: 16px;
+    background: rgba(234, 88, 12, 0.06);
+    display: inline-flex;
+  }
+  .swatch-row { display: flex; gap: 10px; flex-wrap: wrap; }
+  .swatch {
+    flex: 1 1 135px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    background: #0f172a;
+  }
+  .swatch-color { height: 48px; }
+  .swatch-meta { padding: 8px 10px; font-size: 12px; font-family: ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Ferrous-Panel &amp; FerrousX — Bộ nhận diện thương hiệu</h1>
+    <p class="sub">Pure Rust VPS Control Panel &amp; High-Speed HTTP/2 Web Engine · Vector SVG thuần 100%, đọc nét từ 16px tới 512px</p>
+  </header>
+
+  <section class="card">
+    <h2>1. So sánh 2 phương án thiết kế cuối cùng</h2>
+    <div class="grid-2">
+      <div class="stage dark" style="align-items:flex-start">
+        <span class="pill">PHƯƠNG ÁN A (CHÍNH · ĐÃ TÍCH HỢP PANEL &amp; GITHUB)</span>
+        <strong style="font-size:16px">Forged Hex-Core &amp; Control Monogram</strong>
+        <p class="sub" style="margin:0">Khung lục giác sắt rèn vát cạnh 30° loại bỏ hoàn toàn vòng răng cưa Rust gear, kết hợp chữ F trắng vát chéo và khối nút điều khiển cam — tách biệt hẳn cPanel/1Panel/Rust, nét căng tại 16px.</p>
+        <div style="display:flex;align-items:center;gap:18px;flex-wrap:wrap;margin-top:6px">
+          <img src="./ferrous-panel-icon.svg" width="64" height="64" alt="Option A Icon" />
+          <img src="./ferrousx-icon.svg" width="64" height="64" alt="Option A FerrousX Icon" />
+        </div>
+        <img src="./ferrous-panel-on-dark.svg" style="max-width:100%;height:56px" alt="Option A Horizontal" />
+      </div>
+
+      <div class="stage dark" style="align-items:flex-start">
+        <span class="pill alt">PHƯƠNG ÁN B (DỰ PHÒNG SO SÁNH)</span>
+        <strong style="font-size:16px">Command Chevron &amp; Octagon Plate (F&gt;)</strong>
+        <p class="sub" style="margin:0">Khiên bát giác công nghiệp kết hợp chữ F liền mạch đầu mũi tên lệnh `&gt;`, thiên hướng CLI/DevOps. Có sẵn đầy đủ file SVG trong `branding/option-b-*` nếu muốn chuyển đổi.</p>
+        <div style="display:flex;align-items:center;gap:18px;flex-wrap:wrap;margin-top:6px">
+          <img src="./option-b-icon.svg" width="64" height="64" alt="Option B Icon" />
+          <img src="./option-b-ferrousx-icon.svg" width="64" height="64" alt="Option B FerrousX Icon" />
+        </div>
+        <img src="./option-b-logo-horizontal.svg" style="max-width:100%;height:56px" alt="Option B Horizontal" />
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>2. Kiểm thử thu phóng đa kích thước (16px → 512px)</h2>
+    <div class="sizes-row">
+      <div class="size-item">
+        <img src="./favicon.svg" width="16" height="16" alt="16px favicon" />
+        <span class="label">16×16 (favicon)</span>
+      </div>
+      <div class="size-item">
+        <img src="./favicon.svg" width="32" height="32" alt="32px" />
+        <span class="label">32×32</span>
+      </div>
+      <div class="size-item">
+        <img src="./ferrous-panel-icon.svg" width="64" height="64" alt="64px" />
+        <span class="label">64×64</span>
+      </div>
+      <div class="size-item">
+        <img src="./ferrous-panel-icon.svg" width="128" height="128" alt="128px" />
+        <span class="label">128×128</span>
+      </div>
+      <div class="size-item">
+        <img src="./ferrousx-icon.svg" width="64" height="64" alt="64px FerrousX" />
+        <span class="label">64×64 (FerrousX)</span>
+      </div>
+      <div class="size-item">
+        <img src="./apple-touch-icon.png" width="90" height="90" style="border-radius:18px" alt="Apple Touch 180px" />
+        <span class="label">180×180 PNG</span>
+      </div>
+    </div>
+    <div style="margin-top:16px" class="stage dark">
+      <img src="./ferrous-panel-icon.svg" width="320" height="320" alt="512px scale preview" style="width:min(100%, 320px);height:auto" />
+      <span class="label">Vector Sharpness Test (Lớn / Banner — không răng cưa ở mọi tỷ lệ)</span>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>3. Biến thể nền Tối / Sáng / Đơn sắc &amp; Kiểm định WCAG AA</h2>
+    <div class="grid-2">
+      <div class="stage dark">
+        <img src="./ferrous-panel-on-dark.svg" style="max-width:100%;height:60px" alt="On Dark" />
+        <span class="pill wcag">Dark #0F172A · WCAG AAA (17.9:1 white / 7.9:1 #FB923C)</span>
+      </div>
+      <div class="stage light">
+        <img src="./ferrous-panel-on-light.svg" style="max-width:100%;height:60px" alt="On Light" />
+        <span class="pill wcag" style="color:#15803d;background:rgba(21,128,61,0.12);border-color:rgba(21,128,61,0.3)">Light #FFFFFF · WCAG AA (17.9:1 slate / 5.1:1 #C2410C)</span>
+      </div>
+      <div class="stage dark">
+        <img src="./ferrousx-on-dark.svg" style="max-width:100%;height:60px" alt="FerrousX On Dark" />
+        <span class="label">FerrousX Horizontal (Dark) · #38BDF8 (9.3:1)</span>
+      </div>
+      <div class="stage light">
+        <img src="./ferrousx-logo-horizontal.svg" style="max-width:100%;height:60px" alt="FerrousX On Light" />
+        <span class="label">FerrousX Horizontal (Light) · #0284C7 (4.6:1 WCAG AA)</span>
+      </div>
+    </div>
+
+    <div class="grid-3" style="margin-top:16px">
+      <div class="stage dark">
+        <img src="./ferrous-panel-logo-stacked.svg" style="max-width:200px;height:auto" alt="Stacked" />
+        <span class="label">Stacked Lockup (240×160)</span>
+      </div>
+      <div class="stage light">
+        <img src="./ferrous-panel-icon-mono-dark.svg" width="64" height="64" alt="Mono Dark" />
+        <span class="label">Mono Dark (#0F172A)</span>
+      </div>
+      <div class="stage dark">
+        <img src="./ferrous-panel-icon-mono-light.svg" width="64" height="64" alt="Mono Light" />
+        <span class="label">Mono Light (#F8FAFC)</span>
+      </div>
+    </div>
+
+    <div class="grid-2" style="margin-top:16px">
+      <div class="stage checker">
+        <img src="./ferrous-panel-icon-flat.svg" width="72" height="72" alt="Flat Icon" />
+        <span class="label">Flat Version (No Gradient · Print Safe)</span>
+      </div>
+      <div class="stage dark">
+        <div class="clearspace-box">
+          <img src="./ferrous-panel-icon.svg" width="64" height="64" alt="Clear Space" />
+        </div>
+        <span class="label">Clear Space = 25% chiều cao (16px quanh 64px)</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>4. Bảng màu &amp; Banner OpenGraph (1200×630)</h2>
+    <div class="swatch-row" style="margin-bottom:16px">
+      <div class="swatch"><div class="swatch-color" style="background:#EA580C"></div><div class="swatch-meta">Primary Oxide<br/>#EA580C</div></div>
+      <div class="swatch"><div class="swatch-color" style="background:#FB923C"></div><div class="swatch-meta">Forge Amber<br/>#FB923C</div></div>
+      <div class="swatch"><div class="swatch-color" style="background:#C2410C"></div><div class="swatch-meta">Light Text Rust<br/>#C2410C</div></div>
+      <div class="swatch"><div class="swatch-color" style="background:#0EA5E9"></div><div class="swatch-meta">FerrousX Cyan<br/>#0EA5E9</div></div>
+      <div class="swatch"><div class="swatch-color" style="background:#0F172A"></div><div class="swatch-meta">Forged Slate<br/>#0F172A</div></div>
+      <div class="swatch"><div class="swatch-color" style="background:#F8FAFC"></div><div class="swatch-meta">Titanium White<br/>#F8FAFC</div></div>
+    </div>
+    <img src="./og-image.png" alt="OG Banner 1200x630" style="width:100%;height:auto;border-radius:10px;border:1px solid var(--border)" />
+  </section>
+</div>
+</body>
+</html>
