@@ -351,6 +351,59 @@ pub async fn git_deploy_app(
     Ok(HttpResponse::Ok().json(updated))
 }
 
+/// `GET /api/apps/{id}/zero-node` — inspects a deployed website/app's source code & Zero-Node.js readiness.
+pub async fn get_app_zero_node(
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+) -> Result<HttpResponse, PanelError> {
+    state.telemetry.record_request();
+    let _conn_guard = state.telemetry.connection_guard();
+
+    let id = path.into_inner();
+    let report = apps_mod::inspect_app_zero_node(
+        &id,
+        &state.modules,
+        &state.config,
+        &state.webserver,
+    )
+    .await?;
+    Ok(HttpResponse::Ok().json(report))
+}
+
+/// `POST /api/apps/{id}/zero-node/build` — executes Zero-Node.js build/install/bundle pipeline on deployed source code and syncs vhost/systemd runtime.
+pub async fn post_app_zero_node_build(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+    payload: Option<web::Json<crate::api::contract::ZeroNodeBuildRequest>>,
+) -> Result<HttpResponse, PanelError> {
+    state.telemetry.record_request();
+    let _conn_guard = state.telemetry.connection_guard();
+
+    let id = path.into_inner();
+    let body = payload.map(web::Json::into_inner).unwrap_or_default();
+    let resp = apps_mod::build_app_zero_node(
+        &id,
+        body,
+        &state.modules,
+        &state.config,
+        &state.webserver,
+    )
+    .await?;
+
+    let (actor, ip) = actor_and_ip(&req);
+    state.auth_store.append_audit_log(
+        Some(&actor),
+        &ip,
+        "app.zero_node_build",
+        &format!(
+            "id={id} domain={} success={} stack={}",
+            resp.app.domain, resp.success, resp.report.detected_stack
+        ),
+    )?;
+    Ok(HttpResponse::Ok().json(resp))
+}
+
 /// `POST /api/nginx/validate` — validates Nginx or FerrousX vhost syntax.
 pub async fn validate_nginx(
     state: web::Data<AppState>,

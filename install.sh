@@ -565,9 +565,69 @@ install_zero_node_js_css_toolchain() {
       echo -e "${YELLOW}[!] Could not download Bun binary right now (you can install later via Software Store).${NC}"
     fi
   fi
-  if [ -x /usr/local/bin/bun ] && ! command -v node >/dev/null 2>&1; then
-    ln -sf /usr/local/bin/bun /usr/local/bin/node
-    echo -e "${GREEN}[+] Linked /usr/local/bin/node -> /usr/local/bin/bun (Zero-Node.js shebang compatibility).${NC}"
+  if [ -x /usr/local/bin/bun ]; then
+    local zn_dir="/usr/local/lib/ferrous-zero-node/bin"
+    mkdir -p "${zn_dir}"
+    chmod 0755 "${zn_dir}"
+    ln -sf /usr/local/bin/bun "${zn_dir}/node"
+    ln -sf /usr/local/bin/bun "${zn_dir}/bunx"
+    cat > "${zn_dir}/npx" <<'EOF_ZN_NPX'
+#!/bin/sh
+exec /usr/local/bin/bun --bun x "$@"
+EOF_ZN_NPX
+    cat > "${zn_dir}/npm" <<'EOF_ZN_NPM'
+#!/bin/sh
+cmd="${1:-}"
+case "$cmd" in
+  -v|--version) echo "10.9.0-ferrous-zero-node"; exit 0 ;;
+  ci) shift; exec /usr/local/bin/bun install --frozen-lockfile --no-progress ;;
+  install|i|add)
+    shift
+    if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then
+      exec /usr/local/bin/bun add "$@"
+    fi
+    exec /usr/local/bin/bun install --no-progress
+    ;;
+  run) shift; exec /usr/local/bin/bun --bun run "$@" ;;
+  start) shift; exec /usr/local/bin/bun --bun run start "$@" ;;
+  test) shift; exec /usr/local/bin/bun --bun run test "$@" ;;
+  exec) shift; exec /usr/local/bin/bun --bun x "$@" ;;
+  *) exec /usr/local/bin/bun --bun "$@" ;;
+esac
+EOF_ZN_NPM
+    cat > "${zn_dir}/pnpm" <<'EOF_ZN_PNPM'
+#!/bin/sh
+cmd="${1:-}"
+case "$cmd" in
+  -v|--version) echo "9.15.0-ferrous-zero-node"; exit 0 ;;
+  ""|install|i) [ $# -gt 0 ] && shift; exec /usr/local/bin/bun install --no-progress ;;
+  add) shift; exec /usr/local/bin/bun add "$@" ;;
+  remove|rm|uninstall) shift; exec /usr/local/bin/bun remove "$@" ;;
+  dlx|exec) shift; exec /usr/local/bin/bun --bun x "$@" ;;
+  run) shift; exec /usr/local/bin/bun --bun run "$@" ;;
+  *) exec /usr/local/bin/bun --bun run "$@" ;;
+esac
+EOF_ZN_PNPM
+    cat > "${zn_dir}/yarn" <<'EOF_ZN_YARN'
+#!/bin/sh
+cmd="${1:-}"
+case "$cmd" in
+  -v|--version) echo "1.22.22-ferrous-zero-node"; exit 0 ;;
+  ""|install) [ $# -gt 0 ] && shift; exec /usr/local/bin/bun install --no-progress ;;
+  add) shift; exec /usr/local/bin/bun add "$@" ;;
+  remove) shift; exec /usr/local/bin/bun remove "$@" ;;
+  dlx|exec) shift; exec /usr/local/bin/bun --bun x "$@" ;;
+  run) shift; exec /usr/local/bin/bun --bun run "$@" ;;
+  *) exec /usr/local/bin/bun --bun run "$@" ;;
+esac
+EOF_ZN_YARN
+    chmod 0755 "${zn_dir}/npx" "${zn_dir}/npm" "${zn_dir}/pnpm" "${zn_dir}/yarn"
+    for _shim in node bunx npm npx pnpm yarn; do
+      if ! command -v "${_shim}" >/dev/null 2>&1; then
+        ln -sf "${zn_dir}/${_shim}" "/usr/local/bin/${_shim}"
+      fi
+    done
+    echo -e "${GREEN}[+] Enabled Zero-Node.js app shims (node/npm/npx/pnpm/yarn/bunx -> bun) at ${zn_dir}.${NC}"
   fi
 
   if [ ! -x /usr/local/bin/tailwindcss ]; then

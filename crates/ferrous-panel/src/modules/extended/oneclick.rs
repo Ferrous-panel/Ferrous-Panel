@@ -1174,6 +1174,7 @@ pub async fn deploy_oneclick(
         ftp_user: String::new(),
         git_repo_url: effective_git_url,
         git_branch: String::new(),
+        build_script: String::new(),
         web_server_engine: req.web_server_engine,
     };
 

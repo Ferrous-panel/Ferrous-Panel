@@ -726,6 +726,7 @@ fn file_manager_cap_std_confinement_and_cron_dns_validators() -> Result<()> {
             ftp_user: String::new(),
             git_repo_url: String::new(),
             git_branch: String::new(),
+            build_script: String::new(),
             web_server_engine: None,
         },
         &store,
@@ -1146,3 +1147,790 @@ fn openssl_ecdsa_san_certificate_loads_into_rustls_server_config() -> Result<()>
         .with_single_cert(certs, key)?;
     Ok(())
 }
+
+#[test]
+fn zero_node_compat_shims_and_build_command_translation() -> Result<()> {
+    use ferrous_panel::modules::apps::{
+        ensure_zero_node_compat_shims, translate_zero_node_build_command,
+    };
+
+    // 1. Unsafe bun path containing shell metacharacters must be rejected.
+    let ws = TempWorkspace::new("zero-node-shims")?;
+    let shim_dir = ws.path().join("shims");
+    ensure(
+        ensure_zero_node_compat_shims(&shim_dir, Path::new("/tmp/bun;id")).is_err(),
+        "bun path with shell metacharacters must be rejected",
+    )?;
+
+    // 2. Install shims pointing to a tiny fake POSIX bun script that echoes received args.
+    let fake_bun = ws.path().join("fake-bun");
+    std::fs::write(&fake_bun, "#!/bin/sh\nprintf 'BUN_ARGS:%s\\n' \"$*\"\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&fake_bun, std::fs::Permissions::from_mode(0o755))?;
+    }
+
+    let created_dir = ensure_zero_node_compat_shims(&shim_dir, &fake_bun)?;
+    ensure_eq(&created_dir, &shim_dir, "shim dir returned")?;
+    for name in ["node", "bunx", "npm", "npx", "pnpm", "yarn"] {
+        let p = shim_dir.join(name);
+        ensure(p.is_file(), &format!("expected shim {name} to exist"))?;
+    }
+
+    // Verify synthetic version outputs and arg translation for package managers & node.
+    let run_shim = |bin: &str, args: &[&str]| -> Result<String> {
+        let out = std::process::Command::new(shim_dir.join(bin))
+            .args(args)
+            .output()
+            .with_context(|| format!("failed to execute shim {bin}"))?;
+        ensure(
+            out.status.success(),
+            &format!("shim {bin} {args:?} failed: {}", String::from_utf8_lossy(&out.stderr)),
+        )?;
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+
+    ensure_eq(&run_shim("npm", &["--version"])?, &"10.9.0-ferrous-zero-node".to_string(), "npm --version")?;
+    ensure_eq(&run_shim("pnpm", &["--version"])?, &"9.15.0-ferrous-zero-node".to_string(), "pnpm --version")?;
+    ensure_eq(&run_shim("yarn", &["--version"])?, &"1.22.22-ferrous-zero-node".to_string(), "yarn --version")?;
+    ensure_eq(&run_shim("npm", &["run", "build"])?, &"BUN_ARGS:--bun run build".to_string(), "npm run build shim")?;
+    ensure_eq(&run_shim("npm", &["ci"])?, &"BUN_ARGS:install --frozen-lockfile --no-progress".to_string(), "npm ci shim")?;
+    ensure_eq(&run_shim("npm", &["install", "lodash"])?, &"BUN_ARGS:add lodash".to_string(), "npm install pkg shim")?;
+    ensure_eq(&run_shim("npx", &["vite", "build"])?, &"BUN_ARGS:--bun x vite build".to_string(), "npx shim")?;
+    ensure_eq(&run_shim("pnpm", &["dlx", "tailwindcss"])?, &"BUN_ARGS:--bun x tailwindcss".to_string(), "pnpm dlx shim")?;
+    ensure_eq(&run_shim("yarn", &["add", "react"])?, &"BUN_ARGS:add react".to_string(), "yarn add shim")?;
+    ensure_eq(&run_shim("node", &["server.js", "--port", "3000"])?, &"BUN_ARGS:server.js --port 3000".to_string(), "node shim")?;
+
+    // 3. Verify translate_zero_node_build_command translations.
+    let (bin, args, _) = translate_zero_node_build_command("npm run build:prod")?;
+    ensure_eq(&bin, &AllowedBinary::Bun, "npm run -> Bun")?;
+    ensure_eq(
+        &args,
+        &vec!["--bun".to_string(), "run".to_string(), "build:prod".to_string()],
+        "npm run args",
+    )?;
+
+    let (bin, args, _) = translate_zero_node_build_command("pnpm build")?;
+    ensure_eq(&bin, &AllowedBinary::Bun, "pnpm build -> Bun")?;
+    ensure_eq(
+        &args,
+        &vec!["--bun".to_string(), "run".to_string(), "build".to_string()],
+        "pnpm build args",
+    )?;
+
+    let (bin, args, _) = translate_zero_node_build_command("yarn dlx tailwindcss -i a.css -o b.css")?;
+    ensure_eq(&bin, &AllowedBinary::Bun, "yarn dlx -> Bun")?;
+    ensure_eq(
+        &args,
+        &vec![
+            "--bun".to_string(),
+            "x".to_string(),
+            "tailwindcss".to_string(),
+            "-i".to_string(),
+            "a.css".to_string(),
+            "-o".to_string(),
+            "b.css".to_string(),
+        ],
+        "yarn dlx args",
+    )?;
+
+    let (bin, args, _) = translate_zero_node_build_command("npx vite build")?;
+    ensure_eq(&bin, &AllowedBinary::Bun, "npx -> Bun")?;
+    ensure_eq(
+        &args,
+        &vec!["--bun".to_string(), "x".to_string(), "vite".to_string(), "build".to_string()],
+        "npx args",
+    )?;
+
+    let (bin, args, _) = translate_zero_node_build_command("node scripts/build.js --prod")?;
+    ensure_eq(&bin, &AllowedBinary::Bun, "node -> Bun")?;
+    ensure_eq(
+        &args,
+        &vec!["scripts/build.js".to_string(), "--prod".to_string()],
+        "node args",
+    )?;
+
+    let (bin, args, _) = translate_zero_node_build_command("tailwindcss -i src/in.css -o dist/out.css --minify")?;
+    ensure_eq(&bin, &AllowedBinary::TailwindCli, "tailwindcss -> TailwindCli")?;
+    ensure_eq(
+        &args,
+        &vec![
+            "-i".to_string(),
+            "src/in.css".to_string(),
+            "-o".to_string(),
+            "dist/out.css".to_string(),
+            "--minify".to_string(),
+        ],
+        "tailwindcss args",
+    )?;
+
+    // 4. Reject shell metacharacters, empty subcommands, and non-allowlisted binaries.
+    for bad in [
+        "npm run build; rm -rf /",
+        "bun run build && id",
+        "node $(whoami).js",
+        "npm run build | cat",
+        "bash -c 'echo pwned'",
+        "pnpm dlx",
+        "npm run",
+    ] {
+        ensure(
+            translate_zero_node_build_command(bad).is_err(),
+            &format!("translate_zero_node_build_command must reject unsafe input: {bad}"),
+        )?;
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct RecordedBuildCall {
+    bin: AllowedBinary,
+    args: Vec<String>,
+    envs: Vec<(String, String)>,
+    cwd: Option<PathBuf>,
+}
+
+#[derive(Debug, Default)]
+struct RecordingZeroNodeExecutor {
+    calls: std::sync::Mutex<Vec<RecordedBuildCall>>,
+}
+
+impl RecordingZeroNodeExecutor {
+    fn snapshot(&self) -> Vec<RecordedBuildCall> {
+        self.calls
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn clear(&self) {
+        if let Ok(mut g) = self.calls.lock() {
+            g.clear();
+        }
+    }
+}
+
+impl CommandExecutor for RecordingZeroNodeExecutor {
+    fn is_binary_available(&self, bin: AllowedBinary) -> bool {
+        matches!(
+            bin,
+            AllowedBinary::Nginx
+                | AllowedBinary::Systemctl
+                | AllowedBinary::Bun
+                | AllowedBinary::TailwindCli
+                | AllowedBinary::Deno
+                | AllowedBinary::Composer
+                | AllowedBinary::Tar
+        )
+    }
+
+    fn run<'a>(
+        &'a self,
+        bin: AllowedBinary,
+        args: &'a [&'a str],
+        _timeout: Duration,
+    ) -> BoxFuture<'a, Result<CmdOutput, PanelError>> {
+        let owned_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        if let Ok(mut g) = self.calls.lock() {
+            g.push(RecordedBuildCall {
+                bin,
+                args: owned_args,
+                envs: Vec::new(),
+                cwd: None,
+            });
+        }
+        Box::pin(async move {
+            let stdout = match bin {
+                AllowedBinary::Systemctl => {
+                    "ActiveState=active\nSubState=running\nMainPID=6161\nMemoryCurrent=16777216\n"
+                        .to_string()
+                }
+                _ => String::new(),
+            };
+            Ok(CmdOutput {
+                exit_code: Some(0),
+                success: true,
+                stdout,
+                stderr: String::new(),
+            })
+        })
+    }
+
+    fn run_with_env<'a>(
+        &'a self,
+        bin: AllowedBinary,
+        args: &'a [&'a str],
+        envs: &'a [(&'a str, &'a str)],
+        cwd: Option<&'a Path>,
+        _timeout: Duration,
+    ) -> BoxFuture<'a, Result<CmdOutput, PanelError>> {
+        let owned_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let owned_envs: Vec<(String, String)> = envs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let owned_cwd = cwd.map(Path::to_path_buf);
+        if let Ok(mut g) = self.calls.lock() {
+            g.push(RecordedBuildCall {
+                bin,
+                args: owned_args,
+                envs: owned_envs,
+                cwd: owned_cwd,
+            });
+        }
+        Box::pin(async move {
+            Ok(CmdOutput {
+                exit_code: Some(0),
+                success: true,
+                stdout: "ok".to_string(),
+                stderr: String::new(),
+            })
+        })
+    }
+
+    fn http_probe<'a>(
+        &'a self,
+        connect_addr: SocketAddr,
+        host: &'a Domain,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<u16, PanelError>> {
+        static REAL: SystemCommandExecutor = SystemCommandExecutor;
+        REAL.http_probe(connect_addr, host, timeout)
+    }
+}
+
+#[test]
+fn zero_node_deployed_source_lifecycle_monorepo_ssr_php_vite_and_raw_ts() -> Result<()> {
+    use ferrous_panel::modules::apps::ZERO_NODE_SYSTEM_SHIM_DIR;
+
+    run_async(async {
+        let ws = TempWorkspace::new("zero-node-apps-e2e")?;
+        let data_dir = ws.path().join("data");
+        let wwwroot = ws.path().join("wwwroot");
+        std::fs::create_dir_all(&data_dir)?;
+        std::fs::create_dir_all(&wwwroot)?;
+
+        let cfg = Config::for_test(data_dir, wwwroot);
+        let rec = Arc::new(RecordingZeroNodeExecutor::default());
+        let dyn_exec: Arc<dyn CommandExecutor> = rec.clone();
+        let acme = SafePath::under_root(ws.path(), "acme")?;
+        let le_live = SafePath::under_root(ws.path(), "letsencrypt/live")?;
+        let nginx_avail = ws.path().join("nginx/sites-available");
+        let nginx_enabled = ws.path().join("nginx/sites-enabled");
+
+        let nginx_paths = NginxPaths::for_dirs(
+            nginx_avail.clone(),
+            nginx_enabled,
+            acme.clone(),
+            le_live.clone(),
+        )?;
+        let fx_paths = FerrousxPaths::for_dirs(
+            ws.path().join("ferrousx/ferrousx.toml"),
+            ws.path().join("ferrousx/sites"),
+            acme.clone(),
+            le_live.clone(),
+        )?;
+        let ssl_paths = SslPaths::for_dirs(
+            acme,
+            le_live,
+            PathBuf::from("/usr/local/bin/ferrous-panel"),
+            ws.path().join("systemd/ferrous-certbot-renew.service"),
+            ws.path().join("systemd/ferrous-certbot-renew.timer"),
+        );
+
+        let ws_store = WebServerStore::open(&cfg.db_path())?;
+        let ws_mgr = WebServerManager::with_components(
+            ws_store,
+            NginxEngine::new(nginx_paths, Arc::clone(&dyn_exec)),
+            FerrousxEngine::new(fx_paths, Arc::clone(&dyn_exec)),
+            SslManager::new(ssl_paths, Arc::clone(&dyn_exec)),
+            dyn_exec,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18080),
+        );
+
+        let (state_inner, initial_pw) = AppState::init_with_webserver(cfg.clone(), ws_mgr)?;
+        let password = initial_pw
+            .map(|s| s.expose().to_string())
+            .context("expected initial admin password")?;
+        let state = web::Data::new(state_inner);
+        let app = init_service(
+            App::new()
+                .wrap(from_fn(security_headers_middleware))
+                .configure(move |sc| configure_app(sc, state)),
+        )
+        .await;
+
+        let local_peer: SocketAddr = "127.0.0.1:41234".parse()?;
+        let login_res = try_call_service(
+            &app,
+            TestRequest::post()
+                .peer_addr(local_peer)
+                .uri("/api/auth/login")
+                .set_json(json!({
+                    "username": "admin_ferrous",
+                    "password": password,
+                    "rememberMe": false
+                }))
+                .to_request(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("login failed: {e}"))?;
+        ensure_eq(&login_res.status(), &StatusCode::OK, "login status")?;
+        let login_json: Value = serde_json::from_slice(&read_body_bytes(login_res.into_body()).await?)?;
+        let token = login_json["token"].as_str().context("missing auth token")?;
+        let bearer = format!("Bearer {token}");
+
+        // --- Scenario A: Monorepo Vite SPA with custom npm buildScript + VITE_* env var ---
+        let create_spa = try_call_service(
+            &app,
+            TestRequest::post()
+                .peer_addr(local_peer)
+                .uri("/api/apps")
+                .insert_header((header::AUTHORIZATION, bearer.clone()))
+                .set_json(json!({
+                    "name": "Vite Mono",
+                    "framework": "Vite + React 19 / Vue 3 SPA",
+                    "domain": "mono-spa.example.test",
+                    "aliases": [],
+                    "internalPort": 0,
+                    "workingDir": "",
+                    "runSubDir": "frontend",
+                    "execCommand": "",
+                    "workers": 1,
+                    "memoryLimitMb": 256,
+                    "sslEnabled": false,
+                    "http3Quic": false,
+                    "websocketEnabled": false,
+                    "rateLimitRps": 0,
+                    "createDatabase": false,
+                    "dbEngine": "",
+                    "dbName": "",
+                    "dbUser": "",
+                    "dbPassword": "",
+                    "createFtp": false,
+                    "ftpUser": "",
+                    "gitRepoUrl": "",
+                    "gitBranch": "",
+                    "buildScript": "npm run build:web"
+                }))
+                .to_request(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("create mono spa failed: {e}"))?;
+        ensure_eq(&create_spa.status(), &StatusCode::OK, "create mono spa status")?;
+        let spa_json: Value = serde_json::from_slice(&read_body_bytes(create_spa.into_body()).await?)?;
+        let spa_id = spa_json["id"].as_str().context("spa id")?.to_string();
+        let spa_dir = PathBuf::from(spa_json["workingDir"].as_str().context("spa workingDir")?);
+
+        // Simulate user uploading monorepo source files + built output in frontend/
+        let frontend_dir = spa_dir.join("frontend");
+        std::fs::create_dir_all(frontend_dir.join("dist"))?;
+        std::fs::write(
+            frontend_dir.join("package.json"),
+            r#"{"name":"mono-fe","scripts":{"build:web":"vite build"},"devDependencies":{"vite":"^6.0.0"}}"#,
+        )?;
+        std::fs::write(frontend_dir.join("dist/index.html"), "<!doctype html><h1>Built</h1>")?;
+
+        // Set a VITE_* env var so we can verify it is forwarded into Zero-Node build env.
+        let env_res = try_call_service(
+            &app,
+            TestRequest::put()
+                .peer_addr(local_peer)
+                .uri(&format!("/api/apps/{spa_id}/config"))
+                .insert_header((header::AUTHORIZATION, bearer.clone()))
+                .set_json(json!({
+                    "workers": 1,
+                    "memoryLimitMb": 256,
+                    "rateLimitRps": 0,
+                    "envVars": [
+                        { "key": "VITE_API_URL", "value": "https://api.example.test" }
+                    ]
+                }))
+                .to_request(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("set env failed: {e}"))?;
+        ensure_eq(&env_res.status(), &StatusCode::OK, "set env status")?;
+
+        // Inspect Zero-Node report
+        let inspect_spa = try_call_service(
+            &app,
+            TestRequest::get()
+                .peer_addr(local_peer)
+                .uri(&format!("/api/apps/{spa_id}/zero-node"))
+                .insert_header((header::AUTHORIZATION, bearer.clone()))
+                .to_request(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("inspect spa failed: {e}"))?;
+        ensure_eq(&inspect_spa.status(), &StatusCode::OK, "inspect spa status")?;
+        let spa_report: Value = serde_json::from_slice(&read_body_bytes(inspect_spa.into_body()).await?)?;
+        ensure_eq(&spa_report["hasPackageJson"], &json!(true), "spa hasPackageJson")?;
+        ensure(
+            spa_report["sourceDir"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("/frontend"),
+            &format!("expected sourceDir to end with /frontend, got {:?}", spa_report["sourceDir"]),
+        )?;
+        ensure(
+            spa_report["effectiveDocRoot"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("/frontend/dist"),
+            &format!(
+                "expected effectiveDocRoot to end with /frontend/dist, got {:?}",
+                spa_report["effectiveDocRoot"]
+            ),
+        )?;
+
+        // Trigger Zero-Node build
+        rec.clear();
+        let build_spa = try_call_service(
+            &app,
+            TestRequest::post()
+                .peer_addr(local_peer)
+                .uri(&format!("/api/apps/{spa_id}/zero-node/build"))
+                .insert_header((header::AUTHORIZATION, bearer.clone()))
+                .set_json(json!({ "autoInstallToolchain": false }))
+                .to_request(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("build spa failed: {e}"))?;
+        ensure_eq(&build_spa.status(), &StatusCode::OK, "build spa status")?;
+        let build_spa_json: Value = serde_json::from_slice(&read_body_bytes(build_spa.into_body()).await?)?;
+        ensure_eq(&build_spa_json["success"], &json!(true), "build spa success")?;
+
+        let spa_calls = rec.snapshot();
+        let bun_build_call = spa_calls
+            .iter()
+            .find(|c| {
+                c.bin == AllowedBinary::Bun
+                    && c.args == vec!["--bun", "run", "build:web"]
+            })
+            .context("expected translated `bun --bun run build:web` call")?;
+        ensure_eq(
+            &bun_build_call.cwd,
+            &Some(frontend_dir.clone()),
+            "bun build cwd must be monorepo frontend/",
+        )?;
+        ensure(
+            bun_build_call
+                .envs
+                .iter()
+                .any(|(k, v)| k == "VITE_API_URL" && v == "https://api.example.test"),
+            "VITE_API_URL must be forwarded to Zero-Node build env",
+        )?;
+        ensure(
+            bun_build_call
+                .envs
+                .iter()
+                .any(|(k, v)| k == "BUN_INSTALL_CACHE_DIR" && !v.is_empty())
+                && bun_build_call
+                    .envs
+                    .iter()
+                    .any(|(k, v)| k == "CI" && v == "true"),
+            "Zero-Node build must provide writable cache dirs and CI=true",
+        )?;
+        let nginx_vhost = std::fs::read_to_string(nginx_avail.join("mono-spa.example.test.conf"))?;
+        ensure(
+            nginx_vhost.contains("frontend/dist;"),
+            &format!("vhost root must refresh to frontend/dist, got:\n{nginx_vhost}"),
+        )?;
+
+        // Reject shell injection on POST /api/apps/{id}/zero-node/build
+        let bad_build = try_call_service(
+            &app,
+            TestRequest::post()
+                .peer_addr(local_peer)
+                .uri(&format!("/api/apps/{spa_id}/zero-node/build"))
+                .insert_header((header::AUTHORIZATION, bearer.clone()))
+                .set_json(json!({ "buildScript": "npm run build; rm -rf /" }))
+                .to_request(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("bad build request failed: {e}"))?;
+        ensure_eq(
+            &bad_build.status(),
+            &StatusCode::FORBIDDEN,
+            "shell injection in buildScript must be rejected with 403",
+        )?;
+
+        // --- Scenario B: Upload-later Next.js 15 SSR app (placeholder -> uploaded standalone) ---
+        let create_ssr = try_call_service(
+            &app,
+            TestRequest::post()
+                .peer_addr(local_peer)
+                .uri("/api/apps")
+                .insert_header((header::AUTHORIZATION, bearer.clone()))
+                .set_json(json!({
+                    "name": "Next Upload",
+                    "framework": "Next.js 15 (React SSR)",
+                    "domain": "next-upload.example.test",
+                    "aliases": [],
+                    "internalPort": 3311,
+                    "workingDir": "",
+                    "runSubDir": "",
+                    "execCommand": "",
+                    "workers": 1,
+                    "memoryLimitMb": 256,
+                    "sslEnabled": false,
+                    "http3Quic": false,
+                    "websocketEnabled": true,
+                    "rateLimitRps": 0,
+                    "createDatabase": false,
+                    "dbEngine": "",
+                    "dbName": "",
+                    "dbUser": "",
+                    "dbPassword": "",
+                    "createFtp": false,
+                    "ftpUser": "",
+                    "gitRepoUrl": "",
+                    "gitBranch": "",
+                    "buildScript": ""
+                }))
+                .to_request(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("create ssr failed: {e}"))?;
+        ensure_eq(&create_ssr.status(), &StatusCode::OK, "create upload-later SSR app")?;
+        let ssr_json: Value = serde_json::from_slice(&read_body_bytes(create_ssr.into_body()).await?)?;
+        let ssr_id = ssr_json["id"].as_str().context("ssr id")?.to_string();
+        let ssr_dir = PathBuf::from(ssr_json["workingDir"].as_str().context("ssr workingDir")?);
+        let ssr_unit_name = ssr_json["systemdUnit"].as_str().context("ssr unit")?.to_string();
+        ensure(
+            ssr_dir.join("ferrous-placeholder.ts").is_file(),
+            "upload-later SSR app must scaffold ferrous-placeholder.ts",
+        )?;
+        ensure(
+            ssr_json["execCommand"]
+                .as_str()
+                .unwrap_or("")
+                .contains("ferrous-placeholder.ts"),
+            "initial SSR ExecStart should run ferrous-placeholder.ts",
+        )?;
+
+        // User uploads real Next.js standalone build & clicks Zero-Node Build
+        std::fs::create_dir_all(ssr_dir.join(".next/standalone"))?;
+        std::fs::write(
+            ssr_dir.join("package.json"),
+            r#"{"name":"next-app","scripts":{"build":"next build","start":"next start"},"dependencies":{"next":"15.0.0"}}"#,
+        )?;
+        std::fs::write(
+            ssr_dir.join(".next/standalone/server.js"),
+            "console.log('ready');",
+        )?;
+
+        let build_ssr = try_call_service(
+            &app,
+            TestRequest::post()
+                .peer_addr(local_peer)
+                .uri(&format!("/api/apps/{ssr_id}/zero-node/build"))
+                .insert_header((header::AUTHORIZATION, bearer.clone()))
+                .set_json(json!({ "autoInstallToolchain": false }))
+                .to_request(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("build ssr failed: {e}"))?;
+        ensure_eq(&build_ssr.status(), &StatusCode::OK, "build ssr status")?;
+        let build_ssr_json: Value = serde_json::from_slice(&read_body_bytes(build_ssr.into_body()).await?)?;
+        let updated_exec = build_ssr_json["app"]["execCommand"].as_str().unwrap_or("");
+        ensure(
+            updated_exec.contains(".next/standalone/server.js") && !updated_exec.contains("ferrous-placeholder.ts"),
+            &format!("SSR ExecStart must switch from placeholder to standalone server.js, got: {updated_exec}"),
+        )?;
+
+        let unit_file_name = if ssr_unit_name.ends_with(".service") {
+            ssr_unit_name.clone()
+        } else {
+            format!("{ssr_unit_name}.service")
+        };
+        let unit_file_path = cfg.systemd_unit_dir.join(&unit_file_name);
+        let unit_file_content = std::fs::read_to_string(&unit_file_path)
+            .with_context(|| format!("reading systemd unit file {}", unit_file_path.display()))?;
+        ensure(
+            unit_file_content.contains(ZERO_NODE_SYSTEM_SHIM_DIR)
+                && unit_file_content.contains("BUN_RUNTIME_TRANSPILER_CACHE_PATH=/tmp/ferrous-bun-cache")
+                && unit_file_content.contains("XDG_CACHE_HOME=/tmp/.cache"),
+            &format!("systemd unit must include Zero-Node shim PATH and writable /tmp Bun cache, got:\n{unit_file_content}"),
+        )?;
+
+        // --- Scenario C: PHP / Laravel + Vite site runs Bun Zero-Node asset build ---
+        let create_php = try_call_service(
+            &app,
+            TestRequest::post()
+                .peer_addr(local_peer)
+                .uri("/api/apps")
+                .insert_header((header::AUTHORIZATION, bearer.clone()))
+                .set_json(json!({
+                    "name": "Laravel Vite",
+                    "framework": "PHP 8.3-FPM",
+                    "domain": "laravel-vite.example.test",
+                    "aliases": [],
+                    "internalPort": 0,
+                    "workingDir": "",
+                    "runSubDir": "public",
+                    "execCommand": "",
+                    "workers": 1,
+                    "memoryLimitMb": 256,
+                    "sslEnabled": false,
+                    "http3Quic": false,
+                    "websocketEnabled": false,
+                    "rateLimitRps": 0,
+                    "createDatabase": false,
+                    "dbEngine": "",
+                    "dbName": "",
+                    "dbUser": "",
+                    "dbPassword": "",
+                    "createFtp": false,
+                    "ftpUser": "",
+                    "gitRepoUrl": "",
+                    "gitBranch": "",
+                    "buildScript": ""
+                }))
+                .to_request(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("create php failed: {e}"))?;
+        ensure_eq(&create_php.status(), &StatusCode::OK, "create php status")?;
+        let php_json: Value = serde_json::from_slice(&read_body_bytes(create_php.into_body()).await?)?;
+        let php_id = php_json["id"].as_str().context("php id")?.to_string();
+        let php_dir = PathBuf::from(php_json["workingDir"].as_str().context("php workingDir")?);
+        std::fs::create_dir_all(php_dir.join("public"))?;
+        std::fs::write(php_dir.join("public/index.php"), "<?php echo 'ok';")?;
+        std::fs::write(
+            php_dir.join("package.json"),
+            r#"{"name":"laravel-ui","scripts":{"build":"vite build"},"devDependencies":{"vite":"^6.0.0","laravel-vite-plugin":"^1.0.0"}}"#,
+        )?;
+
+        let inspect_php = try_call_service(
+            &app,
+            TestRequest::get()
+                .peer_addr(local_peer)
+                .uri(&format!("/api/apps/{php_id}/zero-node"))
+                .insert_header((header::AUTHORIZATION, bearer.clone()))
+                .to_request(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("inspect php failed: {e}"))?;
+        let php_report: Value = serde_json::from_slice(&read_body_bytes(inspect_php.into_body()).await?)?;
+        ensure(
+            php_report["detectedStack"]
+                .as_str()
+                .unwrap_or("")
+                .contains("PHP / Laravel + Vite"),
+            &format!("expected PHP / Laravel + Vite detection, got {:?}", php_report["detectedStack"]),
+        )?;
+
+        rec.clear();
+        let build_php = try_call_service(
+            &app,
+            TestRequest::post()
+                .peer_addr(local_peer)
+                .uri(&format!("/api/apps/{php_id}/zero-node/build"))
+                .insert_header((header::AUTHORIZATION, bearer.clone()))
+                .set_json(json!({ "autoInstallToolchain": false }))
+                .to_request(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("build php failed: {e}"))?;
+        ensure_eq(&build_php.status(), &StatusCode::OK, "build php status")?;
+        let php_calls = rec.snapshot();
+        ensure(
+            php_calls
+                .iter()
+                .any(|c| c.bin == AllowedBinary::Bun && c.args == vec!["--bun", "run", "build"]),
+            "PHP/Laravel site with package.json must execute Zero-Node Bun Vite build",
+        )?;
+
+        // --- Scenario D: Zero-package.json Static site with Tailwind CSS + raw TS/JSX ---
+        let create_raw = try_call_service(
+            &app,
+            TestRequest::post()
+                .peer_addr(local_peer)
+                .uri("/api/apps")
+                .insert_header((header::AUTHORIZATION, bearer.clone()))
+                .set_json(json!({
+                    "name": "Raw TS Tailwind",
+                    "framework": "Static HTML / SPA",
+                    "domain": "raw-ts.example.test",
+                    "aliases": [],
+                    "internalPort": 0,
+                    "workingDir": "",
+                    "runSubDir": "",
+                    "execCommand": "",
+                    "workers": 1,
+                    "memoryLimitMb": 256,
+                    "sslEnabled": false,
+                    "http3Quic": false,
+                    "websocketEnabled": false,
+                    "rateLimitRps": 0,
+                    "createDatabase": false,
+                    "dbEngine": "",
+                    "dbName": "",
+                    "dbUser": "",
+                    "dbPassword": "",
+                    "createFtp": false,
+                    "ftpUser": "",
+                    "gitRepoUrl": "",
+                    "gitBranch": "",
+                    "buildScript": ""
+                }))
+                .to_request(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("create raw site failed: {e}"))?;
+        ensure_eq(&create_raw.status(), &StatusCode::OK, "create raw site status")?;
+        let raw_json: Value = serde_json::from_slice(&read_body_bytes(create_raw.into_body()).await?)?;
+        let raw_id = raw_json["id"].as_str().context("raw id")?.to_string();
+        let raw_dir = PathBuf::from(raw_json["workingDir"].as_str().context("raw workingDir")?);
+        std::fs::create_dir_all(raw_dir.join("src"))?;
+        std::fs::write(raw_dir.join("src/input.css"), "@import \"tailwindcss\";\n")?;
+        std::fs::write(raw_dir.join("src/main.tsx"), "console.log('zero-node-raw-ts');\n")?;
+
+        let inspect_raw = try_call_service(
+            &app,
+            TestRequest::get()
+                .peer_addr(local_peer)
+                .uri(&format!("/api/apps/{raw_id}/zero-node"))
+                .insert_header((header::AUTHORIZATION, bearer.clone()))
+                .to_request(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("inspect raw failed: {e}"))?;
+        let raw_report: Value = serde_json::from_slice(&read_body_bytes(inspect_raw.into_body()).await?)?;
+        ensure_eq(&raw_report["hasPackageJson"], &json!(false), "raw hasPackageJson=false")?;
+        ensure_eq(&raw_report["hasTailwindInput"], &json!(true), "raw hasTailwindInput=true")?;
+        ensure_eq(&raw_report["hasRawTsEntry"], &json!(true), "raw hasRawTsEntry=true")?;
+
+        rec.clear();
+        let build_raw = try_call_service(
+            &app,
+            TestRequest::post()
+                .peer_addr(local_peer)
+                .uri(&format!("/api/apps/{raw_id}/zero-node/build"))
+                .insert_header((header::AUTHORIZATION, bearer.clone()))
+                .set_json(json!({ "autoInstallToolchain": false }))
+                .to_request(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("build raw failed: {e}"))?;
+        ensure_eq(&build_raw.status(), &StatusCode::OK, "build raw status")?;
+        let raw_calls = rec.snapshot();
+        ensure(
+            raw_calls.iter().any(|c| c.bin == AllowedBinary::TailwindCli),
+            "zero-package.json Tailwind CSS site must invoke TailwindCli",
+        )?;
+        ensure(
+            raw_calls
+                .iter()
+                .any(|c| c.bin == AllowedBinary::Bun && c.args.first().map(String::as_str) == Some("build")),
+            "zero-package.json raw TS/JSX site must invoke `bun build`",
+        )?;
+
+        Ok(())
+    })
+}
+

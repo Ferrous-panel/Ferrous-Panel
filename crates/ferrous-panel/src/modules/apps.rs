@@ -1,6 +1,7 @@
 use crate::api::contract::{
     AppStatus, DeployWebsiteRequest, EnvVar, ManagedApp, PhpVersionTag, RewritePresetType,
-    WebServerEngineType, WebsiteLiveTestResult, WebsiteRuntimeType,
+    WebServerEngineType, WebsiteLiveTestResult, WebsiteRuntimeType, ZeroNodeBuildRequest,
+    ZeroNodeBuildResponse, ZeroNodeSourceReport,
 };
 use crate::config::Config;
 use crate::error::PanelError;
@@ -24,6 +25,8 @@ use std::time::Duration;
 
 const SYSTEMD_TIMEOUT: Duration = Duration::from_secs(20);
 const BUILD_TIMEOUT: Duration = Duration::from_secs(180);
+pub const ZERO_NODE_SYSTEM_SHIM_DIR: &str = "/usr/local/lib/ferrous-zero-node/bin";
+const ZERO_NODE_PLACEHOLDER_FILE: &str = "ferrous-placeholder.ts";
 
 fn is_static_runtime(fw: WebsiteRuntimeType) -> bool {
     matches!(
@@ -48,7 +51,7 @@ fn is_js_ssr_runtime(fw: WebsiteRuntimeType) -> bool {
 }
 
 fn is_js_or_css_runtime(fw: WebsiteRuntimeType) -> bool {
-    is_static_runtime(fw) || is_js_ssr_runtime(fw)
+    is_static_runtime(fw) || is_js_ssr_runtime(fw) || is_php_runtime(fw)
 }
 
 fn is_rust_runtime(fw: WebsiteRuntimeType) -> bool {
@@ -118,6 +121,521 @@ fn deno_binary_path() -> String {
     sync_world_executable_runtime_bin(raw, "deno")
 }
 
+fn resolve_zero_node_shim_dir(config: &Config) -> PathBuf {
+    if config.is_production() {
+        PathBuf::from(ZERO_NODE_SYSTEM_SHIM_DIR)
+    } else {
+        config.data_dir.join("zero-node-bin")
+    }
+}
+
+fn zero_node_shims_present(shim_dir: &Path) -> bool {
+    ["node", "bunx", "npm", "npx", "pnpm", "yarn"]
+        .iter()
+        .all(|name| shim_dir.join(name).exists())
+}
+
+/// Creates or refreshes the Zero-Node.js POSIX compatibility shims (`node`, `bunx`, `npm`, `npx`,
+/// `pnpm`, `yarn` -> `bun`) inside `shim_dir` (mode `0755`), enabling any deployed website/app
+/// source code, `package.json` script, or child process to execute without Node.js installed.
+pub fn ensure_zero_node_compat_shims(
+    shim_dir: &Path,
+    bun_bin: &Path,
+) -> Result<PathBuf, PanelError> {
+    let bun_str = bun_bin.display().to_string();
+    if bun_str.is_empty()
+        || !bun_str.starts_with('/')
+        || !bun_str
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_'))
+    {
+        return Err(PanelError::Validation(
+            "invalid bun binary path for Zero-Node compatibility shim".to_string(),
+        ));
+    }
+
+    std::fs::create_dir_all(shim_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(shim_dir, std::fs::Permissions::from_mode(0o755));
+    }
+
+    for link_name in ["node", "bunx"] {
+        let dst = shim_dir.join(link_name);
+        if dst.exists() || dst.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(&dst);
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(bun_bin, &dst)?;
+    }
+
+    let npx_script = format!(
+        "#!/bin/sh\n# Managed by FerrousPanel Zero-Node.js\nexec \"{bun_str}\" --bun x \"$@\"\n"
+    );
+    atomic_write_file(&shim_dir.join("npx"), npx_script.as_bytes(), 0o755)?;
+
+    let npm_script = format!(
+        r#"#!/bin/sh
+# Managed by FerrousPanel Zero-Node.js (npm -> bun)
+BUN_BIN="{bun_str}"
+cmd="${{1:-}}"
+case "$cmd" in
+  -v|--version)
+    echo "10.9.0-ferrous-zero-node"
+    exit 0
+    ;;
+  ci)
+    shift
+    exec "$BUN_BIN" install --frozen-lockfile --no-progress
+    ;;
+  install|i|add)
+    shift
+    if [ $# -gt 0 ] && [ "${{1#-}}" = "$1" ]; then
+      exec "$BUN_BIN" add "$@"
+    fi
+    exec "$BUN_BIN" install --no-progress
+    ;;
+  run)
+    shift
+    exec "$BUN_BIN" --bun run "$@"
+    ;;
+  start)
+    shift
+    exec "$BUN_BIN" --bun run start "$@"
+    ;;
+  test)
+    shift
+    exec "$BUN_BIN" --bun run test "$@"
+    ;;
+  exec)
+    shift
+    exec "$BUN_BIN" --bun x "$@"
+    ;;
+  *)
+    exec "$BUN_BIN" --bun "$@"
+    ;;
+esac
+"#
+    );
+    atomic_write_file(&shim_dir.join("npm"), npm_script.as_bytes(), 0o755)?;
+
+    let pnpm_script = format!(
+        r#"#!/bin/sh
+# Managed by FerrousPanel Zero-Node.js (pnpm -> bun)
+BUN_BIN="{bun_str}"
+cmd="${{1:-}}"
+case "$cmd" in
+  -v|--version)
+    echo "9.15.0-ferrous-zero-node"
+    exit 0
+    ;;
+  ""|install|i)
+    [ $# -gt 0 ] && shift
+    exec "$BUN_BIN" install --no-progress
+    ;;
+  add)
+    shift
+    exec "$BUN_BIN" add "$@"
+    ;;
+  remove|rm|uninstall)
+    shift
+    exec "$BUN_BIN" remove "$@"
+    ;;
+  dlx|exec)
+    shift
+    exec "$BUN_BIN" --bun x "$@"
+    ;;
+  run)
+    shift
+    exec "$BUN_BIN" --bun run "$@"
+    ;;
+  *)
+    exec "$BUN_BIN" --bun run "$@"
+    ;;
+esac
+"#
+    );
+    atomic_write_file(&shim_dir.join("pnpm"), pnpm_script.as_bytes(), 0o755)?;
+
+    let yarn_script = format!(
+        r#"#!/bin/sh
+# Managed by FerrousPanel Zero-Node.js (yarn -> bun)
+BUN_BIN="{bun_str}"
+cmd="${{1:-}}"
+case "$cmd" in
+  -v|--version)
+    echo "1.22.22-ferrous-zero-node"
+    exit 0
+    ;;
+  ""|install)
+    [ $# -gt 0 ] && shift
+    exec "$BUN_BIN" install --no-progress
+    ;;
+  add)
+    shift
+    exec "$BUN_BIN" add "$@"
+    ;;
+  remove)
+    shift
+    exec "$BUN_BIN" remove "$@"
+    ;;
+  dlx|exec)
+    shift
+    exec "$BUN_BIN" --bun x "$@"
+    ;;
+  run)
+    shift
+    exec "$BUN_BIN" --bun run "$@"
+    ;;
+  *)
+    exec "$BUN_BIN" --bun run "$@"
+    ;;
+esac
+"#
+    );
+    atomic_write_file(&shim_dir.join("yarn"), yarn_script.as_bytes(), 0o755)?;
+
+    Ok(shim_dir.to_path_buf())
+}
+
+#[derive(Debug, Default)]
+struct PackageJsonInfo {
+    scripts: BTreeMap<String, String>,
+    main_entry: Option<String>,
+    dep_names: Vec<String>,
+}
+
+fn parse_package_json_info(source_dir: &Path) -> Option<PackageJsonInfo> {
+    let raw = std::fs::read_to_string(source_dir.join("package.json")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let mut info = PackageJsonInfo::default();
+    if let Some(obj) = val.get("scripts").and_then(|s| s.as_object()) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                let t = s.trim();
+                if !t.is_empty() {
+                    info.scripts.insert(k.clone(), t.to_string());
+                }
+            }
+        }
+    }
+    if let Some(m) = val.get("main").and_then(|v| v.as_str()) {
+        let t = m.trim();
+        if !t.is_empty() && !t.contains("..") && !t.contains('\0') {
+            info.main_entry = Some(t.to_string());
+        }
+    }
+    for key in ["dependencies", "devDependencies"] {
+        if let Some(obj) = val.get(key).and_then(|v| v.as_object()) {
+            for dep in obj.keys() {
+                info.dep_names.push(dep.to_ascii_lowercase());
+            }
+        }
+    }
+    Some(info)
+}
+
+fn resolve_project_source_dir(working_dir: &Path, run_sub_dir: &str) -> PathBuf {
+    let trimmed = run_sub_dir
+        .trim()
+        .trim_start_matches('/')
+        .trim_end_matches('/');
+    if !trimmed.is_empty() && !trimmed.contains("..") && !trimmed.contains('\0') {
+        let candidate = working_dir.join(trimmed);
+        if candidate.is_dir()
+            && candidate.starts_with(working_dir)
+            && (candidate.join("package.json").is_file()
+                || candidate.join("deno.json").is_file()
+                || candidate.join("deno.jsonc").is_file()
+                || candidate.join("Cargo.toml").is_file()
+                || candidate.join("composer.json").is_file()
+                || find_tailwind_input_output(&candidate).is_some()
+                || find_raw_ts_entry(&candidate).is_some())
+        {
+            return candidate;
+        }
+    }
+    working_dir.to_path_buf()
+}
+
+fn find_raw_ts_entry(source_dir: &Path) -> Option<PathBuf> {
+    const CANDIDATES: &[&str] = &[
+        "src/main.tsx",
+        "src/main.ts",
+        "src/index.tsx",
+        "src/index.ts",
+        "src/app.tsx",
+        "src/app.ts",
+        "main.tsx",
+        "main.ts",
+        "app.tsx",
+        "app.ts",
+    ];
+    for rel in CANDIDATES {
+        let p = source_dir.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn detect_zero_node_stack(source_dir: &Path, framework: WebsiteRuntimeType) -> String {
+    let has_composer = source_dir.join("composer.json").is_file();
+    if let Some(pkg) = parse_package_json_info(source_dir) {
+        let has_dep = |needle: &str| pkg.dep_names.iter().any(|d| d == needle);
+        if has_composer || is_php_runtime(framework) {
+            if has_dep("vite") || has_dep("laravel-vite-plugin") {
+                return "PHP / Laravel + Vite (Zero-Node Bun)".to_string();
+            }
+            if has_dep("tailwindcss") {
+                return "PHP + Tailwind CSS (Zero-Node Bun)".to_string();
+            }
+            return "PHP + JS/CSS Assets (Zero-Node Bun)".to_string();
+        }
+        if has_dep("next") || source_dir.join("next.config.mjs").is_file() || source_dir.join("next.config.ts").is_file() || source_dir.join("next.config.js").is_file() {
+            return "Next.js (Zero-Node Bun SSR)".to_string();
+        }
+        if has_dep("nuxt") || source_dir.join("nuxt.config.ts").is_file() {
+            return "Nuxt 3 (Zero-Node Bun Nitro)".to_string();
+        }
+        if has_dep("@sveltejs/kit") || source_dir.join("svelte.config.js").is_file() {
+            return "SvelteKit 2 (Zero-Node Bun)".to_string();
+        }
+        if has_dep("astro") || source_dir.join("astro.config.mjs").is_file() || source_dir.join("astro.config.ts").is_file() {
+            return "Astro 5 (Zero-Node Bun)".to_string();
+        }
+        if has_dep("@remix-run/react") || has_dep("@react-router/serve") {
+            return "Remix / React Router v7 (Zero-Node Bun)".to_string();
+        }
+        if has_dep("@nestjs/core") || source_dir.join("nest-cli.json").is_file() {
+            return "NestJS API (Zero-Node Bun)".to_string();
+        }
+        if has_dep("elysia") || has_dep("hono") {
+            return "Bun / Elysia / Hono Native".to_string();
+        }
+        if has_dep("vite") || source_dir.join("vite.config.ts").is_file() || source_dir.join("vite.config.js").is_file() {
+            return "Vite + React/Vue SPA (Zero-Node Bun)".to_string();
+        }
+        if has_dep("express") || has_dep("fastify") || has_dep("koa") {
+            return "Express / Fastify API (Zero-Node Bun)".to_string();
+        }
+        if has_dep("react-scripts") || has_dep("webpack") || has_dep("parcel") {
+            return "JS/TS Web Bundle (Zero-Node Bun)".to_string();
+        }
+        return "JavaScript / TypeScript (Zero-Node Bun)".to_string();
+    }
+    if source_dir.join("deno.json").is_file() || source_dir.join("deno.jsonc").is_file() {
+        return "Deno 2 Native (Zero-Node)".to_string();
+    }
+    if find_tailwind_input_output(source_dir).is_some() {
+        return "Tailwind CSS v4 Standalone (Rust Oxide)".to_string();
+    }
+    if find_raw_ts_entry(source_dir).is_some() {
+        return "Raw TypeScript / JSX (Bun Native Bundler)".to_string();
+    }
+    if source_dir.join(ZERO_NODE_PLACEHOLDER_FILE).is_file() {
+        return "Zero-Node Starter (Waiting for Source Upload)".to_string();
+    }
+    if is_rust_runtime(framework) || source_dir.join("Cargo.toml").is_file() {
+        return "Rust Cargo Native".to_string();
+    }
+    if is_php_runtime(framework) || has_composer {
+        return "PHP-FPM / Composer".to_string();
+    }
+    "Static HTML / Assets".to_string()
+}
+
+/// Validates and translates a custom build command (including `npm`/`pnpm`/`yarn`/`npx`/`node`)
+/// into a strictly allowlisted Zero-Node binary + argv list (never invoked through a shell).
+pub fn translate_zero_node_build_command(
+    raw: &str,
+) -> Result<(AllowedBinary, Vec<String>, String), PanelError> {
+    let clean = validate_exec_start(raw)?;
+    let tokens: Vec<String> = clean.split_whitespace().map(ToString::to_string).collect();
+    let Some(first) = tokens.first() else {
+        return Err(PanelError::Validation(
+            "buildScript must not be empty".to_string(),
+        ));
+    };
+    let rest: Vec<String> = tokens.iter().skip(1).cloned().collect();
+    let first_name = Path::new(first)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(first.as_str());
+
+    match first_name {
+        "bun" => {
+            let mut args = Vec::new();
+            if matches!(rest.first().map(String::as_str), Some("run" | "x")) {
+                args.push("--bun".to_string());
+            }
+            args.extend(rest);
+            if args.is_empty() {
+                args = vec!["--bun".to_string(), "run".to_string(), "build".to_string()];
+            }
+            let display = format!("bun {}", args.join(" "));
+            Ok((AllowedBinary::Bun, args, display))
+        }
+        "bunx" | "npx" => {
+            if rest.is_empty() {
+                return Err(PanelError::Validation(
+                    "npx/bunx build command requires a target tool".to_string(),
+                ));
+            }
+            let mut args = vec!["--bun".to_string(), "x".to_string()];
+            args.extend(rest);
+            let display = format!("bun {}", args.join(" "));
+            Ok((AllowedBinary::Bun, args, display))
+        }
+        "node" | "nodejs" => {
+            if rest.is_empty() {
+                return Err(PanelError::Validation(
+                    "node build command requires a script path".to_string(),
+                ));
+            }
+            let display = format!("bun {}", rest.join(" "));
+            Ok((AllowedBinary::Bun, rest, display))
+        }
+        "npm" | "pnpm" | "yarn" => {
+            if rest.is_empty() {
+                let args = vec!["--bun".to_string(), "run".to_string(), "build".to_string()];
+                let display = format!("bun {}", args.join(" "));
+                return Ok((AllowedBinary::Bun, args, display));
+            }
+            let first_sub = rest.first().map(String::as_str).unwrap_or("build");
+            let args = match first_sub {
+                "install" | "i" | "ci" => vec!["install".to_string(), "--no-progress".to_string()],
+                "run" => {
+                    if rest.len() < 2 {
+                        return Err(PanelError::Validation(
+                            "npm/pnpm/yarn run requires a script name".to_string(),
+                        ));
+                    }
+                    let mut out = vec!["--bun".to_string()];
+                    out.extend(rest);
+                    out
+                }
+                "exec" | "dlx" => {
+                    if rest.len() < 2 {
+                        return Err(PanelError::Validation(
+                            "pnpm/yarn exec/dlx requires a target tool".to_string(),
+                        ));
+                    }
+                    let mut out = vec!["--bun".to_string(), "x".to_string()];
+                    out.extend(rest.into_iter().skip(1));
+                    out
+                }
+                _ => {
+                    let mut out = vec!["--bun".to_string(), "run".to_string()];
+                    out.extend(rest);
+                    out
+                }
+            };
+            let display = format!("bun {}", args.join(" "));
+            Ok((AllowedBinary::Bun, args, display))
+        }
+        "deno" => {
+            let args = if rest.is_empty() {
+                vec!["task".to_string(), "build".to_string()]
+            } else {
+                rest
+            };
+            let display = format!("deno {}", args.join(" "));
+            Ok((AllowedBinary::Deno, args, display))
+        }
+        "tailwindcss" => {
+            let display = format!("tailwindcss {}", rest.join(" "));
+            Ok((AllowedBinary::TailwindCli, rest, display))
+        }
+        "cargo" => {
+            let args = if rest.is_empty() {
+                vec!["build".to_string(), "--release".to_string()]
+            } else {
+                rest
+            };
+            let display = format!("cargo {}", args.join(" "));
+            Ok((AllowedBinary::Cargo, args, display))
+        }
+        other => Err(PanelError::Validation(format!(
+            "unsupported Zero-Node build command '{other}'; use bun, npm, pnpm, yarn, npx, node, deno, tailwindcss, or cargo"
+        ))),
+    }
+}
+
+/// Scaffolds a lightweight Zero-Node placeholder server when an SSR JS/TS website is created
+/// without Git source yet (so the user can upload their `.zip` or source files via File Manager
+/// without the initial `systemctl enable --now` failing & rolling back).
+fn scaffold_zero_node_placeholder_if_empty(
+    working_dir: &Path,
+    domain: &str,
+    framework: WebsiteRuntimeType,
+    internal_port: u16,
+) -> Result<Option<String>, PanelError> {
+    if !is_js_ssr_runtime(framework) {
+        return Ok(None);
+    }
+    let has_existing_source = working_dir.join("package.json").is_file()
+        || working_dir.join("deno.json").is_file()
+        || working_dir.join("deno.jsonc").is_file()
+        || working_dir.join("server.js").is_file()
+        || working_dir.join("server.mjs").is_file()
+        || working_dir.join("index.js").is_file()
+        || working_dir.join("main.ts").is_file()
+        || working_dir.join("src/index.ts").is_file()
+        || working_dir.join("src/server.ts").is_file();
+    if has_existing_source {
+        return Ok(None);
+    }
+
+    let safe_dom = domain
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+
+    if matches!(framework, WebsiteRuntimeType::Deno2) {
+        let entry = working_dir.join("main.ts");
+        let code = format!(
+            r#"const port = Number(Deno.env.get("PORT") || "{internal_port}");
+Deno.serve({{ hostname: "127.0.0.1", port }}, () =>
+  new Response(
+    `<!doctype html><html lang="vi"><head><meta charset="utf-8"><title>{safe_dom} — Zero-Node.js Ready</title></head><body style="font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:grid;place-items:center;min-height:100vh;margin:0"><main style="max-width:560px;padding:32px;border-radius:16px;background:#1e293b;border:1px solid #334155"><h1 style="margin:0 0 12px;color:#fb923c">{safe_dom}</h1><p style="margin:0 0 8px">Deno 2 Zero-Node.js runtime is active on 127.0.0.1:${{port}}.</p><p style="margin:0;color:#94a3b8">Upload your source code via File Manager or connect Git, then click <strong>Zero-Node Build &amp; Deploy</strong>.</p></main></body></html>`,
+    {{ headers: {{ "content-type": "text/html; charset=utf-8" }} }},
+  ),
+);
+"#
+        );
+        atomic_write_file(&entry, code.as_bytes(), 0o644)?;
+        return Ok(Some(format!(
+            "Scaffolded Zero-Node Deno placeholder ({}) — upload source code and run Zero-Node Build.",
+            entry.display()
+        )));
+    }
+
+    let entry = working_dir.join(ZERO_NODE_PLACEHOLDER_FILE);
+    let code = format!(
+        r#"const port = Number(process.env.PORT || "{internal_port}");
+Bun.serve({{
+  hostname: "127.0.0.1",
+  port,
+  fetch() {{
+    return new Response(
+      `<!doctype html><html lang="vi"><head><meta charset="utf-8"><title>{safe_dom} — Zero-Node.js Ready</title></head><body style="font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:grid;place-items:center;min-height:100vh;margin:0"><main style="max-width:560px;padding:32px;border-radius:16px;background:#1e293b;border:1px solid #334155"><h1 style="margin:0 0 12px;color:#fb923c">{safe_dom}</h1><p style="margin:0 0 8px">FerrousPanel Zero-Node.js (Bun) runtime is active on 127.0.0.1:${{port}} — Node.js not required.</p><p style="margin:0;color:#94a3b8">Upload your website/app source code in File Manager or connect Git, then click <strong>Zero-Node Build &amp; Deploy</strong>.</p></main></body></html>`,
+      {{ headers: {{ "content-type": "text/html; charset=utf-8" }} }},
+    );
+  }},
+}});
+"#
+    );
+    atomic_write_file(&entry, code.as_bytes(), 0o644)?;
+    Ok(Some(format!(
+        "Scaffolded Zero-Node Bun starter ({}) so systemd & SSL start immediately — upload real source code and run Zero-Node Build.",
+        entry.display()
+    )))
+}
+
 /// Detects the compiled release binary inside `<working_dir>/target/release/` from `Cargo.toml`.
 fn detect_rust_release_binary(working_dir: &Path) -> Option<PathBuf> {
     let cargo_toml = std::fs::read_to_string(working_dir.join("Cargo.toml")).ok()?;
@@ -178,8 +696,8 @@ fn detect_rust_release_binary(working_dir: &Path) -> Option<PathBuf> {
 }
 
 /// Automatically normalizes framework execution commands:
-/// - Converts legacy `node`/`npm`/`pnpm`/`yarn`/`npx` commands (or empty JS exec commands)
-///   into Zero-Node.js native `bun --bun` / `deno` commands.
+/// - Converts legacy `node`/`npm`/`pnpm`/`yarn`/`npx`/`tsx`/`ts-node`/`nodemon` commands
+///   (or empty/placeholder JS exec commands) into Zero-Node.js native `bun --bun` / `deno` commands.
 /// - Auto-resolves compiled `target/release/<bin>` binaries for Rust, `.venv` / Python commands, and Go binaries.
 fn normalize_zero_node_exec_command(
     framework: WebsiteRuntimeType,
@@ -268,12 +786,52 @@ fn normalize_zero_node_exec_command(
 
     let bun = bun_binary_path();
     let deno = deno_binary_path();
+    let is_placeholder_exec = trimmed.contains(ZERO_NODE_PLACEHOLDER_FILE);
+    let has_real_source = working_dir.join("package.json").is_file()
+        || working_dir.join(".next/standalone/server.js").is_file()
+        || working_dir.join(".output/server/index.mjs").is_file()
+        || working_dir.join("build/index.js").is_file()
+        || working_dir.join("dist/server/entry.mjs").is_file()
+        || working_dir.join("dist/main.js").is_file()
+        || working_dir.join("dist/index.js").is_file()
+        || working_dir.join("server.mjs").is_file()
+        || working_dir.join("server.js").is_file()
+        || working_dir.join("index.js").is_file()
+        || working_dir.join("src/index.ts").is_file()
+        || working_dir.join("deno.json").is_file()
+        || working_dir.join("deno.jsonc").is_file();
 
-    if trimmed.is_empty() || trimmed == "/usr/bin/env" {
+    if trimmed.is_empty()
+        || trimmed == "/usr/bin/env"
+        || (is_placeholder_exec && has_real_source)
+    {
+        let pkg_info = parse_package_json_info(working_dir);
+        let has_start = pkg_info
+            .as_ref()
+            .is_some_and(|p| p.scripts.contains_key("start"));
+        let has_preview = pkg_info
+            .as_ref()
+            .is_some_and(|p| p.scripts.contains_key("preview"));
+        let pkg_main_file = pkg_info
+            .as_ref()
+            .and_then(|p| p.main_entry.as_deref())
+            .map(|m| working_dir.join(m))
+            .filter(|p| p.is_file() && p.starts_with(working_dir));
+
         let default_cmd = match framework {
             WebsiteRuntimeType::NextJs15 | WebsiteRuntimeType::NodeJsNextJs => {
                 if working_dir.join(".next/standalone/server.js").is_file() {
                     format!("{bun} {dir_str}/.next/standalone/server.js")
+                } else if has_start {
+                    format!("{bun} --bun run start")
+                } else if working_dir.join("server.mjs").is_file() {
+                    format!("{bun} {dir_str}/server.mjs")
+                } else if working_dir.join("server.js").is_file() {
+                    format!("{bun} {dir_str}/server.js")
+                } else if let Some(ref main_f) = pkg_main_file {
+                    format!("{bun} {}", main_f.display())
+                } else if working_dir.join(ZERO_NODE_PLACEHOLDER_FILE).is_file() {
+                    format!("{bun} run {dir_str}/{ZERO_NODE_PLACEHOLDER_FILE}")
                 } else {
                     format!("{bun} --bun run start")
                 }
@@ -281,8 +839,10 @@ fn normalize_zero_node_exec_command(
             WebsiteRuntimeType::Nuxt3 => {
                 if working_dir.join(".output/server/index.mjs").is_file() {
                     format!("{bun} {dir_str}/.output/server/index.mjs")
-                } else if package_json_has_script(working_dir, "start") {
+                } else if has_start {
                     format!("{bun} --bun run start")
+                } else if working_dir.join(ZERO_NODE_PLACEHOLDER_FILE).is_file() {
+                    format!("{bun} run {dir_str}/{ZERO_NODE_PLACEHOLDER_FILE}")
                 } else {
                     format!("{bun} {dir_str}/.output/server/index.mjs")
                 }
@@ -290,8 +850,10 @@ fn normalize_zero_node_exec_command(
             WebsiteRuntimeType::SvelteKit2 => {
                 if working_dir.join("build/index.js").is_file() {
                     format!("{bun} {dir_str}/build/index.js")
-                } else if package_json_has_script(working_dir, "start") {
+                } else if has_start {
                     format!("{bun} --bun run start")
+                } else if working_dir.join(ZERO_NODE_PLACEHOLDER_FILE).is_file() {
+                    format!("{bun} run {dir_str}/{ZERO_NODE_PLACEHOLDER_FILE}")
                 } else {
                     format!("{bun} {dir_str}/build/index.js")
                 }
@@ -299,10 +861,12 @@ fn normalize_zero_node_exec_command(
             WebsiteRuntimeType::Astro5 => {
                 if working_dir.join("dist/server/entry.mjs").is_file() {
                     format!("{bun} {dir_str}/dist/server/entry.mjs")
-                } else if package_json_has_script(working_dir, "start") {
+                } else if has_start {
                     format!("{bun} --bun run start")
-                } else if package_json_has_script(working_dir, "preview") {
+                } else if has_preview {
                     format!("{bun} --bun run preview -- --host 127.0.0.1 --port {internal_port}")
+                } else if working_dir.join(ZERO_NODE_PLACEHOLDER_FILE).is_file() {
+                    format!("{bun} run {dir_str}/{ZERO_NODE_PLACEHOLDER_FILE}")
                 } else {
                     format!("{bun} {dir_str}/dist/server/entry.mjs")
                 }
@@ -310,6 +874,10 @@ fn normalize_zero_node_exec_command(
             WebsiteRuntimeType::RemixReactRouterV7 => {
                 if working_dir.join("build/server/index.js").is_file() {
                     format!("{bun} --bun x react-router-serve {dir_str}/build/server/index.js")
+                } else if has_start {
+                    format!("{bun} --bun run start")
+                } else if working_dir.join(ZERO_NODE_PLACEHOLDER_FILE).is_file() {
+                    format!("{bun} run {dir_str}/{ZERO_NODE_PLACEHOLDER_FILE}")
                 } else {
                     format!("{bun} --bun run start")
                 }
@@ -319,6 +887,14 @@ fn normalize_zero_node_exec_command(
                     format!("{bun} {dir_str}/dist/main.js")
                 } else if working_dir.join("dist/src/main.js").is_file() {
                     format!("{bun} {dir_str}/dist/src/main.js")
+                } else if working_dir.join("dist/index.js").is_file() {
+                    format!("{bun} {dir_str}/dist/index.js")
+                } else if has_start {
+                    format!("{bun} --bun run start")
+                } else if let Some(ref main_f) = pkg_main_file {
+                    format!("{bun} {}", main_f.display())
+                } else if working_dir.join(ZERO_NODE_PLACEHOLDER_FILE).is_file() {
+                    format!("{bun} run {dir_str}/{ZERO_NODE_PLACEHOLDER_FILE}")
                 } else {
                     format!("{bun} --bun run start")
                 }
@@ -326,8 +902,18 @@ fn normalize_zero_node_exec_command(
             WebsiteRuntimeType::BunElysiaJs => {
                 if working_dir.join("src/index.ts").is_file() {
                     format!("{bun} run {dir_str}/src/index.ts")
-                } else if package_json_has_script(working_dir, "start") {
+                } else if working_dir.join("src/server.ts").is_file() {
+                    format!("{bun} run {dir_str}/src/server.ts")
+                } else if working_dir.join("dist/index.js").is_file() {
+                    format!("{bun} {dir_str}/dist/index.js")
+                } else if working_dir.join("server.js").is_file() {
+                    format!("{bun} {dir_str}/server.js")
+                } else if has_start {
                     format!("{bun} --bun run start")
+                } else if let Some(ref main_f) = pkg_main_file {
+                    format!("{bun} {}", main_f.display())
+                } else if working_dir.join(ZERO_NODE_PLACEHOLDER_FILE).is_file() {
+                    format!("{bun} run {dir_str}/{ZERO_NODE_PLACEHOLDER_FILE}")
                 } else {
                     format!("{bun} run {dir_str}/src/index.ts")
                 }
@@ -354,7 +940,7 @@ fn normalize_zero_node_exec_command(
         .unwrap_or(first);
 
     match first_name {
-        "node" | "nodejs" => {
+        "node" | "nodejs" | "tsx" | "ts-node" | "nodemon" => {
             let rewritten = if rest.is_empty() {
                 format!("{bun} --bun run start")
             } else {
@@ -363,7 +949,7 @@ fn normalize_zero_node_exec_command(
             (
                 rewritten.clone(),
                 Some(format!(
-                    "Zero-Node.js mode: translated Node.js command -> {rewritten}"
+                    "Zero-Node.js mode: translated {first_name} command -> {rewritten}"
                 )),
             )
         }
@@ -372,6 +958,8 @@ fn normalize_zero_node_exec_command(
                 format!("{bun} --bun run start")
             } else if rest.first().copied() == Some("run") {
                 format!("{bun} --bun {}", rest.join(" "))
+            } else if matches!(rest.first().copied(), Some("exec" | "dlx")) {
+                format!("{bun} --bun x {}", rest.iter().skip(1).copied().collect::<Vec<_>>().join(" "))
             } else {
                 format!("{bun} --bun run {}", rest.join(" "))
             };
@@ -382,7 +970,7 @@ fn normalize_zero_node_exec_command(
                 )),
             )
         }
-        "npx" => {
+        "npx" | "bunx" => {
             let rewritten = if rest.is_empty() {
                 format!("{bun} --bun run start")
             } else {
@@ -391,7 +979,7 @@ fn normalize_zero_node_exec_command(
             (
                 rewritten.clone(),
                 Some(format!(
-                    "Zero-Node.js mode: translated npx command -> {rewritten}"
+                    "Zero-Node.js mode: translated {first_name} command -> {rewritten}"
                 )),
             )
         }
@@ -435,6 +1023,7 @@ fn ensure_default_js_envs(
             ("NITRO_PORT", port_str.as_str()),
             ("NITRO_HOST", "127.0.0.1"),
             ("NODE_ENV", "production"),
+            ("NEXT_TELEMETRY_DISABLED", "1"),
         ];
         for (k, v) in defaults {
             if !envs.iter().any(|(ek, _)| ek == k) {
@@ -470,7 +1059,8 @@ fn ensure_default_js_envs(
 }
 
 /// Resolves the effective static output directory (e.g. `dist/`, `build/`, `out/`, `.output/public`)
-/// inside `working_dir` for zero-Node.js JS/CSS frameworks served directly by FerrousX/Nginx.
+/// inside `working_dir` (or monorepo `run_sub_dir`) for zero-Node.js JS/CSS frameworks served
+/// directly by FerrousX/Nginx.
 fn resolve_effective_doc_root(
     working_dir: &Path,
     run_sub_dir: &str,
@@ -483,11 +1073,18 @@ fn resolve_effective_doc_root(
         && (is_static_runtime(framework) || is_php_runtime(framework))
     {
         let explicit = working_dir.join(trimmed);
-        if explicit.is_dir()
-            && explicit.starts_with(working_dir)
-            && (is_php_runtime(framework) || explicit.join("index.html").is_file())
-        {
-            return explicit;
+        if explicit.is_dir() && explicit.starts_with(working_dir) {
+            if is_static_runtime(framework) {
+                for candidate in ["dist", "build", "out", ".output/public", "public"] {
+                    let nested = explicit.join(candidate);
+                    if nested.is_dir() && nested.join("index.html").is_file() {
+                        return nested;
+                    }
+                }
+            }
+            if is_php_runtime(framework) || explicit.join("index.html").is_file() {
+                return explicit;
+            }
         }
     }
 
@@ -504,17 +1101,8 @@ fn resolve_effective_doc_root(
 }
 
 fn package_json_has_script(working_dir: &Path, script_name: &str) -> bool {
-    let pkg_path = working_dir.join("package.json");
-    let Ok(raw) = std::fs::read_to_string(&pkg_path) else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return false;
-    };
-    val.get("scripts")
-        .and_then(|s| s.get(script_name))
-        .and_then(|s| s.as_str())
-        .is_some_and(|s| !s.trim().is_empty())
+    parse_package_json_info(working_dir)
+        .is_some_and(|info| info.scripts.contains_key(script_name))
 }
 
 fn find_tailwind_input_output(working_dir: &Path) -> Option<(PathBuf, PathBuf)> {
@@ -524,6 +1112,7 @@ fn find_tailwind_input_output(working_dir: &Path) -> Option<(PathBuf, PathBuf)> 
         ("styles/input.css", "styles/output.css"),
         ("assets/input.css", "assets/output.css"),
         ("src/styles.css", "dist/styles.css"),
+        ("resources/css/app.css", "public/css/app.css"),
     ];
     for (inp, out) in INPUT_CANDIDATES {
         let inp_path = working_dir.join(inp);
@@ -535,28 +1124,99 @@ fn find_tailwind_input_output(working_dir: &Path) -> Option<(PathBuf, PathBuf)> 
     None
 }
 
-/// Executes a real Zero-Node.js JS/TS/CSS or native Rust Cargo build directly via allowlisted
-/// native binaries (`bun --bun`, `tailwindcss` standalone CLI, `deno`, or `cargo build --release`).
+#[derive(Debug)]
+struct ZeroNodeBuildOutcome {
+    logs: Vec<String>,
+    succeeded: bool,
+    ran_steps: usize,
+    source_dir: PathBuf,
+    detected_stack: String,
+}
+
+fn prepare_zero_node_build_env(
+    config: &Config,
+    node_env: &str,
+    app_env_vars: &[(String, String)],
+    shim_dir: Option<&Path>,
+) -> Vec<(String, String)> {
+    let build_home = if config.is_production() {
+        PathBuf::from("/tmp/ferrous-zero-node-home")
+    } else {
+        config.data_dir.join("zero-node-home")
+    };
+    let cache_dir = build_home.join(".cache");
+    let bun_cache = build_home.join(".bun-cache");
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let _ = std::fs::create_dir_all(&bun_cache);
+
+    let path_val = match shim_dir {
+        Some(dir) => format!("{}:/usr/local/bin:/usr/bin:/bin", dir.display()),
+        None => "/usr/local/bin:/usr/bin:/bin".to_string(),
+    };
+
+    let mut envs: Vec<(String, String)> = vec![
+        ("PATH".to_string(), path_val),
+        ("HOME".to_string(), build_home.display().to_string()),
+        ("TMPDIR".to_string(), "/tmp".to_string()),
+        ("XDG_CACHE_HOME".to_string(), cache_dir.display().to_string()),
+        ("BUN_INSTALL_CACHE_DIR".to_string(), bun_cache.display().to_string()),
+        ("CI".to_string(), "true".to_string()),
+        ("NODE_ENV".to_string(), node_env.to_string()),
+        ("NEXT_TELEMETRY_DISABLED".to_string(), "1".to_string()),
+        ("ASTRO_TELEMETRY_DISABLED".to_string(), "1".to_string()),
+    ];
+
+    for (k, v) in app_env_vars {
+        let upper = k.to_ascii_uppercase();
+        if matches!(
+            upper.as_str(),
+            "PATH" | "HOME" | "TMPDIR" | "NODE_ENV" | "LD_PRELOAD" | "LD_LIBRARY_PATH"
+        ) {
+            continue;
+        }
+        if !envs.iter().any(|(ek, _)| ek == k) {
+            envs.push((k.clone(), v.clone()));
+        }
+    }
+    envs
+}
+
+/// Executes a real Zero-Node.js JS/TS/CSS (including Laravel/PHP Vite+Tailwind, monorepo subdirs,
+/// custom build scripts, standalone Tailwind v4 Oxide, raw TS/JSX, Deno) or native Rust Cargo build
+/// directly via allowlisted native binaries without Node.js.
 async fn run_zero_node_js_css_build(
     working_dir: &Path,
+    run_sub_dir: &str,
     framework: WebsiteRuntimeType,
+    custom_build_script: &str,
+    app_env_vars: &[(String, String)],
+    config: &Config,
     executor: &dyn CommandExecutor,
-) -> Vec<String> {
+) -> ZeroNodeBuildOutcome {
+    let source_dir = resolve_project_source_dir(working_dir, run_sub_dir);
+    let detected_stack = detect_zero_node_stack(&source_dir, framework);
     let mut logs = Vec::new();
+    let mut succeeded = true;
+    let mut ran_steps = 0usize;
     let now = Utc::now().to_rfc3339();
 
     if is_rust_runtime(framework) {
-        if working_dir.join("Cargo.toml").is_file() {
+        if source_dir.join("Cargo.toml").is_file() {
             if executor.is_binary_available(AllowedBinary::Cargo) {
+                ran_steps += 1;
                 logs.push(format!(
-                    "[{now}] Rust framework build: running `cargo build --release`..."
+                    "[{now}] Rust framework build: running `cargo build --release` in {}...",
+                    source_dir.display()
                 ));
                 match executor
                     .run_with_env(
                         AllowedBinary::Cargo,
                         &["build", "--release"],
-                        &[("PATH", "/usr/local/bin:/root/.cargo/bin:/usr/bin:/bin")],
-                        Some(working_dir),
+                        &[
+                            ("PATH", "/usr/local/bin:/root/.cargo/bin:/usr/bin:/bin"),
+                            ("HOME", "/root"),
+                        ],
+                        Some(&source_dir),
                         BUILD_TIMEOUT,
                     )
                     .await
@@ -568,6 +1228,7 @@ async fn run_zero_node_js_css_build(
                         ));
                     }
                     Ok(out) => {
+                        succeeded = false;
                         let detail = if out.stderr.is_empty() {
                             out.stdout
                         } else {
@@ -581,6 +1242,7 @@ async fn run_zero_node_js_css_build(
                         ));
                     }
                     Err(err) => {
+                        succeeded = false;
                         logs.push(format!(
                             "[{}] `cargo build --release` failed: {err}",
                             Utc::now().to_rfc3339()
@@ -593,14 +1255,21 @@ async fn run_zero_node_js_css_build(
                 ));
             }
         }
-        return logs;
+        return ZeroNodeBuildOutcome {
+            logs,
+            succeeded,
+            ran_steps,
+            source_dir,
+            detected_stack,
+        };
     }
 
     if is_php_runtime(framework)
-        && working_dir.join("composer.json").is_file()
-        && !working_dir.join("vendor/autoload.php").is_file()
+        && source_dir.join("composer.json").is_file()
+        && !source_dir.join("vendor/autoload.php").is_file()
         && executor.is_binary_available(AllowedBinary::Composer)
     {
+        ran_steps += 1;
         logs.push(format!(
             "[{now}] PHP Composer project detected: running `composer install --no-dev --optimize-autoloader`..."
         ));
@@ -618,8 +1287,9 @@ async fn run_zero_node_js_css_build(
                 &[
                     ("COMPOSER_ALLOW_SUPERUSER", "1"),
                     ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+                    ("HOME", "/tmp"),
                 ],
-                Some(working_dir),
+                Some(&source_dir),
                 BUILD_TIMEOUT,
             )
             .await
@@ -631,6 +1301,7 @@ async fn run_zero_node_js_css_build(
                 ));
             }
             Ok(out) => {
+                succeeded = false;
                 let detail = if out.stderr.is_empty() {
                     out.stdout
                 } else {
@@ -644,6 +1315,7 @@ async fn run_zero_node_js_css_build(
                 ));
             }
             Err(err) => {
+                succeeded = false;
                 logs.push(format!(
                     "[{}] `composer install` error: {err}",
                     Utc::now().to_rfc3339()
@@ -653,28 +1325,76 @@ async fn run_zero_node_js_css_build(
     }
 
     if !is_js_or_css_runtime(framework) {
-        return logs;
+        return ZeroNodeBuildOutcome {
+            logs,
+            succeeded,
+            ran_steps,
+            source_dir,
+            detected_stack,
+        };
     }
 
-    let has_package_json = working_dir.join("package.json").is_file();
+    let bun_available = executor.is_binary_available(AllowedBinary::Bun);
+    let shim_dir_opt = if bun_available {
+        let target_shim_dir = resolve_zero_node_shim_dir(config);
+        let bun_path = PathBuf::from(bun_binary_path());
+        match ensure_zero_node_compat_shims(&target_shim_dir, &bun_path) {
+            Ok(dir) => Some(dir),
+            Err(err) => {
+                logs.push(format!(
+                    "[{}] Warning: Zero-Node compat shims skipped ({err}); falling back to direct bun binary.",
+                    Utc::now().to_rfc3339()
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let has_package_json = source_dir.join("package.json").is_file();
+    let has_pkg_build_script = package_json_has_script(&source_dir, "build");
     let has_deno_json =
-        working_dir.join("deno.json").is_file() || working_dir.join("deno.jsonc").is_file();
-    let tailwind_pair = find_tailwind_input_output(working_dir);
+        source_dir.join("deno.json").is_file() || source_dir.join("deno.jsonc").is_file();
+    let tailwind_pair = find_tailwind_input_output(&source_dir);
+    let raw_ts_entry = find_raw_ts_entry(&source_dir);
+    let trimmed_custom = custom_build_script.trim();
+    let mut ran_js_build_step = false;
+
+    let dev_envs = prepare_zero_node_build_env(
+        config,
+        "development",
+        app_env_vars,
+        shim_dir_opt.as_deref(),
+    );
+    let dev_env_refs: Vec<(&str, &str)> = dev_envs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let prod_envs = prepare_zero_node_build_env(
+        config,
+        "production",
+        app_env_vars,
+        shim_dir_opt.as_deref(),
+    );
+    let prod_env_refs: Vec<(&str, &str)> = prod_envs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
 
     if has_package_json {
-        if executor.is_binary_available(AllowedBinary::Bun) {
+        if bun_available {
+            ran_steps += 1;
             logs.push(format!(
-                "[{now}] Zero-Node.js build: installing dependencies via Bun (no Node.js required)..."
+                "[{now}] Zero-Node.js ({detected_stack}): installing dependencies via Bun in {} (no Node.js required)...",
+                source_dir.display()
             ));
             match executor
                 .run_with_env(
                     AllowedBinary::Bun,
                     &["install", "--no-progress"],
-                    &[
-                        ("NODE_ENV", "development"),
-                        ("PATH", "/usr/local/bin:/usr/bin:/bin"),
-                    ],
-                    Some(working_dir),
+                    &dev_env_refs,
+                    Some(&source_dir),
                     BUILD_TIMEOUT,
                 )
                 .await
@@ -684,16 +1404,82 @@ async fn run_zero_node_js_css_build(
                         "[{}] Bun install succeeded.",
                         Utc::now().to_rfc3339()
                     ));
-                    if package_json_has_script(working_dir, "build") {
+                    if !trimmed_custom.is_empty() {
+                        match translate_zero_node_build_command(trimmed_custom) {
+                            Ok((bin, owned_args, display)) => {
+                                if executor.is_binary_available(bin) {
+                                    ran_steps += 1;
+                                    ran_js_build_step = true;
+                                    let arg_refs: Vec<&str> =
+                                        owned_args.iter().map(String::as_str).collect();
+                                    logs.push(format!(
+                                        "[{}] Running custom Zero-Node build: `{display}`...",
+                                        Utc::now().to_rfc3339()
+                                    ));
+                                    match executor
+                                        .run_with_env(
+                                            bin,
+                                            &arg_refs,
+                                            &prod_env_refs,
+                                            Some(&source_dir),
+                                            BUILD_TIMEOUT,
+                                        )
+                                        .await
+                                    {
+                                        Ok(build_out) if build_out.success => {
+                                            logs.push(format!(
+                                                "[{}] Custom Zero-Node build (`{display}`) completed cleanly.",
+                                                Utc::now().to_rfc3339()
+                                            ));
+                                        }
+                                        Ok(build_out) => {
+                                            succeeded = false;
+                                            let detail = if build_out.stderr.is_empty() {
+                                                build_out.stdout
+                                            } else {
+                                                build_out.stderr
+                                            };
+                                            logs.push(format!(
+                                                "[{}] Custom Zero-Node build (`{display}`) exited ({:?}): {}",
+                                                Utc::now().to_rfc3339(),
+                                                build_out.exit_code,
+                                                detail.chars().take(400).collect::<String>()
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            succeeded = false;
+                                            logs.push(format!(
+                                                "[{}] Custom Zero-Node build (`{display}`) failed: {err}",
+                                                Utc::now().to_rfc3339()
+                                            ));
+                                        }
+                                    }
+                                } else {
+                                    succeeded = false;
+                                    logs.push(format!(
+                                        "[{}] Required binary '{}' for custom build `{display}` is not installed.",
+                                        Utc::now().to_rfc3339(),
+                                        bin.label()
+                                    ));
+                                }
+                            }
+                            Err(err) => {
+                                succeeded = false;
+                                logs.push(format!(
+                                    "[{}] Rejected custom buildScript: {err}",
+                                    Utc::now().to_rfc3339()
+                                ));
+                            }
+                        }
+                    } else if has_pkg_build_script {
+                        ran_steps += 1;
+                        ran_js_build_step = true;
                         match executor
                             .run_with_env(
                                 AllowedBinary::Bun,
                                 &["--bun", "run", "build"],
-                                &[
-                                    ("NODE_ENV", "production"),
-                                    ("PATH", "/usr/local/bin:/usr/bin:/bin"),
-                                ],
-                                Some(working_dir),
+                                &prod_env_refs,
+                                Some(&source_dir),
                                 BUILD_TIMEOUT,
                             )
                             .await
@@ -705,6 +1491,7 @@ async fn run_zero_node_js_css_build(
                                 ));
                             }
                             Ok(build_out) => {
+                                succeeded = false;
                                 let detail = if build_out.stderr.is_empty() {
                                     build_out.stdout
                                 } else {
@@ -712,14 +1499,15 @@ async fn run_zero_node_js_css_build(
                                 };
                                 let brief: String = detail.chars().take(400).collect();
                                 logs.push(format!(
-                                    "[{}] `bun run build` exited ({:?}): {brief}",
+                                    "[{}] `bun --bun run build` exited ({:?}): {brief}",
                                     Utc::now().to_rfc3339(),
                                     build_out.exit_code
                                 ));
                             }
                             Err(err) => {
+                                succeeded = false;
                                 logs.push(format!(
-                                    "[{}] `bun run build` failed: {err}",
+                                    "[{}] `bun --bun run build` failed: {err}",
                                     Utc::now().to_rfc3339()
                                 ));
                             }
@@ -727,6 +1515,7 @@ async fn run_zero_node_js_css_build(
                     }
                 }
                 Ok(out) => {
+                    succeeded = false;
                     let detail = if out.stderr.is_empty() {
                         out.stdout
                     } else {
@@ -740,6 +1529,7 @@ async fn run_zero_node_js_css_build(
                     ));
                 }
                 Err(err) => {
+                    succeeded = false;
                     logs.push(format!(
                         "[{}] `bun install` error: {err}",
                         Utc::now().to_rfc3339()
@@ -747,21 +1537,81 @@ async fn run_zero_node_js_css_build(
                 }
             }
         } else {
+            succeeded = false;
             logs.push(format!(
-                "[{now}] Detected package.json — install Bun (Zero-Node.js) in Software Store or run update.sh to enable automatic JS/TS framework builds without Node.js."
+                "[{now}] Detected package.json in {} — install Bun (Zero-Node.js) via Software Store or enable Auto-Install Toolchain to build without Node.js.",
+                source_dir.display()
             ));
         }
+    } else if !trimmed_custom.is_empty() {
+        match translate_zero_node_build_command(trimmed_custom) {
+            Ok((bin, owned_args, display)) => {
+                if executor.is_binary_available(bin) {
+                    ran_steps += 1;
+                    ran_js_build_step = true;
+                    let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+                    match executor
+                        .run_with_env(
+                            bin,
+                            &arg_refs,
+                            &prod_env_refs,
+                            Some(&source_dir),
+                            BUILD_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Ok(out) if out.success => logs.push(format!(
+                            "[{}] Custom Zero-Node build (`{display}`) completed cleanly.",
+                            Utc::now().to_rfc3339()
+                        )),
+                        Ok(out) => {
+                            succeeded = false;
+                            let detail = if out.stderr.is_empty() {
+                                out.stdout
+                            } else {
+                                out.stderr
+                            };
+                            logs.push(format!(
+                                "[{}] Custom Zero-Node build (`{display}`) exited ({:?}): {}",
+                                Utc::now().to_rfc3339(),
+                                out.exit_code,
+                                detail.chars().take(400).collect::<String>()
+                            ));
+                        }
+                        Err(err) => {
+                            succeeded = false;
+                            logs.push(format!(
+                                "[{}] Custom Zero-Node build (`{display}`) failed: {err}",
+                                Utc::now().to_rfc3339()
+                            ));
+                        }
+                    }
+                } else {
+                    succeeded = false;
+                    logs.push(format!(
+                        "[{now}] Binary '{}' required for `{display}` is not installed.",
+                        bin.label()
+                    ));
+                }
+            }
+            Err(err) => {
+                succeeded = false;
+                logs.push(format!("[{now}] Invalid buildScript: {err}"));
+            }
+        }
     } else if has_deno_json && executor.is_binary_available(AllowedBinary::Deno) {
-        let deno_raw = std::fs::read_to_string(working_dir.join("deno.json"))
-            .or_else(|_| std::fs::read_to_string(working_dir.join("deno.jsonc")))
+        let deno_raw = std::fs::read_to_string(source_dir.join("deno.json"))
+            .or_else(|_| std::fs::read_to_string(source_dir.join("deno.jsonc")))
             .unwrap_or_default();
         if deno_raw.contains("\"build\"") {
+            ran_steps += 1;
+            ran_js_build_step = true;
             match executor
                 .run_with_env(
                     AllowedBinary::Deno,
                     &["task", "build"],
-                    &[],
-                    Some(working_dir),
+                    &prod_env_refs,
+                    Some(&source_dir),
                     BUILD_TIMEOUT,
                 )
                 .await
@@ -770,23 +1620,30 @@ async fn run_zero_node_js_css_build(
                     "[{}] Zero-Node.js Deno build (`deno task build`) completed cleanly.",
                     Utc::now().to_rfc3339()
                 )),
-                Ok(out) => logs.push(format!(
-                    "[{}] `deno task build` exited ({:?}): {}",
-                    Utc::now().to_rfc3339(),
-                    out.exit_code,
-                    out.stderr.chars().take(300).collect::<String>()
-                )),
-                Err(err) => logs.push(format!(
-                    "[{}] `deno task build` error: {err}",
-                    Utc::now().to_rfc3339()
-                )),
+                Ok(out) => {
+                    succeeded = false;
+                    logs.push(format!(
+                        "[{}] `deno task build` exited ({:?}): {}",
+                        Utc::now().to_rfc3339(),
+                        out.exit_code,
+                        out.stderr.chars().take(300).collect::<String>()
+                    ));
+                }
+                Err(err) => {
+                    succeeded = false;
+                    logs.push(format!(
+                        "[{}] `deno task build` error: {err}",
+                        Utc::now().to_rfc3339()
+                    ));
+                }
             }
         }
     }
 
     // Standalone Tailwind CSS v4 native binary (Rust Oxide engine — ZERO Node.js!)
     if let Some((inp_path, out_path)) = tailwind_pair {
-        if !has_package_json && executor.is_binary_available(AllowedBinary::TailwindCli) {
+        if !ran_js_build_step && executor.is_binary_available(AllowedBinary::TailwindCli) {
+            ran_steps += 1;
             if let Some(parent) = out_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -796,8 +1653,8 @@ async fn run_zero_node_js_css_build(
                 .run_with_env(
                     AllowedBinary::TailwindCli,
                     &["-i", &inp_str, "-o", &out_str, "--minify"],
-                    &[],
-                    Some(working_dir),
+                    &prod_env_refs,
+                    Some(&source_dir),
                     BUILD_TIMEOUT,
                 )
                 .await
@@ -811,6 +1668,7 @@ async fn run_zero_node_js_css_build(
                     ));
                 }
                 Ok(out) => {
+                    succeeded = false;
                     let detail = if out.stderr.is_empty() {
                         out.stdout
                     } else {
@@ -824,6 +1682,7 @@ async fn run_zero_node_js_css_build(
                     ));
                 }
                 Err(err) => {
+                    succeeded = false;
                     logs.push(format!(
                         "[{}] Tailwind CSS standalone build error: {err}",
                         Utc::now().to_rfc3339()
@@ -833,7 +1692,71 @@ async fn run_zero_node_js_css_build(
         }
     }
 
-    logs
+    // Raw TypeScript / JSX / TSX frontend bundle via native Bun bundler (zero package.json/Node.js!)
+    if !ran_js_build_step && !has_package_json && !has_deno_json && is_static_runtime(framework) {
+        if let Some(entry_path) = raw_ts_entry {
+            if bun_available {
+                ran_steps += 1;
+                let entry_str = entry_path.display().to_string();
+                let out_dir = source_dir.join("dist").display().to_string();
+                match executor
+                    .run_with_env(
+                        AllowedBinary::Bun,
+                        &[
+                            "build",
+                            &entry_str,
+                            "--outdir",
+                            &out_dir,
+                            "--target=browser",
+                            "--minify",
+                        ],
+                        &prod_env_refs,
+                        Some(&source_dir),
+                        BUILD_TIMEOUT,
+                    )
+                    .await
+                {
+                    Ok(out) if out.success => {
+                        logs.push(format!(
+                            "[{}] Bun Native Bundler compiled {} -> {} (Zero-Node.js, no package.json required).",
+                            Utc::now().to_rfc3339(),
+                            entry_path.display(),
+                            out_dir
+                        ));
+                    }
+                    Ok(out) => {
+                        succeeded = false;
+                        let detail = if out.stderr.is_empty() {
+                            out.stdout
+                        } else {
+                            out.stderr
+                        };
+                        logs.push(format!(
+                            "[{}] `bun build` exited ({:?}): {}",
+                            Utc::now().to_rfc3339(),
+                            out.exit_code,
+                            detail.chars().take(300).collect::<String>()
+                        ));
+                    }
+                    Err(err) => {
+                        succeeded = false;
+                        logs.push(format!(
+                            "[{}] `bun build` error: {err}",
+                            Utc::now().to_rfc3339()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    ZeroNodeBuildOutcome {
+        logs,
+        succeeded,
+        ran_steps,
+        source_dir,
+        detected_stack,
+    }
 }
 
 fn default_rewrite_preset(fw: WebsiteRuntimeType) -> RewritePresetType {
@@ -1002,10 +1925,21 @@ pub fn render_systemd_unit_with_env_file(
     out.push_str("ProtectKernelTunables=true\n");
     out.push_str("ProtectControlGroups=true\n");
     if !env_vars.iter().any(|(k, _)| k == "PATH") {
-        out.push_str("Environment=\"PATH=/usr/local/bin:/usr/bin:/bin\"\n");
+        out.push_str(&format!(
+            "Environment=\"PATH={ZERO_NODE_SYSTEM_SHIM_DIR}:/usr/local/bin:/usr/bin:/bin\"\n"
+        ));
     }
     if !env_vars.iter().any(|(k, _)| k == "HOME") {
         out.push_str("Environment=\"HOME=/var/www\"\n");
+    }
+    if !env_vars.iter().any(|(k, _)| k == "XDG_CACHE_HOME") {
+        out.push_str("Environment=\"XDG_CACHE_HOME=/tmp/.cache\"\n");
+    }
+    if !env_vars
+        .iter()
+        .any(|(k, _)| k == "BUN_RUNTIME_TRANSPILER_CACHE_PATH")
+    {
+        out.push_str("Environment=\"BUN_RUNTIME_TRANSPILER_CACHE_PATH=/tmp/ferrous-bun-cache\"\n");
     }
     if let Some(env_path) = env_file_path {
         out.push_str(&format!("EnvironmentFile=-{}\n", env_path.display()));
@@ -2363,14 +3297,22 @@ pub async fn deploy_app(
         initial_logs.push(git_log);
     }
 
-    // Run Zero-Node.js JS/TS/CSS or native Rust Cargo build if source exists.
-    let build_logs = run_zero_node_js_css_build(
+    if !req.build_script.trim().is_empty() {
+        let _ = translate_zero_node_build_command(&req.build_script)?;
+    }
+
+    // Run Zero-Node.js JS/TS/CSS (incl. monorepo run_sub_dir & PHP+Vite/Tailwind) or native Rust Cargo build.
+    let build_outcome = run_zero_node_js_css_build(
         safe_working.as_path(),
+        &req.run_sub_dir,
         req.framework,
+        &req.build_script,
+        &clean_envs,
+        config,
         webserver.executor().as_ref(),
     )
     .await;
-    initial_logs.extend(build_logs);
+    initial_logs.extend(build_outcome.logs);
     ensure_wwwroot_ownership(
         safe_working.as_path(),
         config,
@@ -2487,19 +3429,7 @@ pub async fn deploy_app(
         }
     }
 
-    let daemon_working_dir = {
-        let sub = req.run_sub_dir.trim().trim_start_matches('/').trim_end_matches('/');
-        if !sub.is_empty() && !sub.contains("..") && !sub.contains('\0') {
-            let candidate = safe_working.as_path().join(sub);
-            if candidate.is_dir() && candidate.starts_with(safe_working.as_path()) {
-                candidate
-            } else {
-                safe_working.as_path().to_path_buf()
-            }
-        } else {
-            safe_working.as_path().to_path_buf()
-        }
-    };
+    let daemon_working_dir = resolve_project_source_dir(safe_working.as_path(), &req.run_sub_dir);
 
     let mut systemd_unit = String::new();
     let mut effective_exec_command = req.exec_command.clone();
@@ -2507,6 +3437,33 @@ pub async fn deploy_app(
         && !is_php_runtime(req.framework)
         && !is_pure_reverse_proxy(req.framework)
     {
+        if trimmed_repo.is_empty()
+            && is_js_ssr_runtime(req.framework)
+            && (req.exec_command.trim().is_empty() || req.exec_command.trim() == "/usr/bin/env")
+        {
+            if let Some(placeholder_note) = scaffold_zero_node_placeholder_if_empty(
+                &daemon_working_dir,
+                domain.as_str(),
+                req.framework,
+                effective_port,
+            )? {
+                initial_logs.push(format!("[{}] {placeholder_note}", Utc::now().to_rfc3339()));
+                ensure_wwwroot_ownership(
+                    safe_working.as_path(),
+                    config,
+                    webserver.executor().as_ref(),
+                )
+                .await;
+            }
+        }
+        if is_js_ssr_runtime(req.framework)
+            && webserver
+                .executor()
+                .is_binary_available(AllowedBinary::Bun)
+        {
+            let shim_dir = resolve_zero_node_shim_dir(config);
+            let _ = ensure_zero_node_compat_shims(&shim_dir, Path::new(&bun_binary_path()));
+        }
         let (normalized_exec, rewrite_note) = normalize_zero_node_exec_command(
             req.framework,
             &req.exec_command,
@@ -2800,7 +3757,7 @@ pub async fn deploy_app(
         backup_count: 0,
         git_repo_url: normalized_repo_url,
         git_branch: normalized_branch_name,
-        build_script: String::new(),
+        build_script: req.build_script.trim().to_string(),
         last_deploy_commit: "HEAD".to_string(),
         last_deploy_time: Utc::now().to_rfc3339(),
         url_rewrite_preset: default_rewrite_preset(req.framework),
@@ -2824,6 +3781,432 @@ pub async fn deploy_app(
     Ok(enrich_app(app, config, webserver).await)
 }
 
+async fn sync_app_runtime_after_build(
+    app: &mut ManagedApp,
+    safe_working: &Path,
+    config: &Config,
+    webserver: &WebServerManager,
+) -> Result<(), PanelError> {
+    if is_static_runtime(app.framework) {
+        if let Ok(domain) = Domain::parse(&app.domain) {
+            let mut aliases = Vec::new();
+            for a in &app.aliases {
+                if let Ok(d) = Domain::parse(a) {
+                    aliases.push(d);
+                }
+            }
+            let effective_root =
+                resolve_effective_doc_root(safe_working, &app.run_sub_dir, app.framework);
+            if let Ok(mut spec) = build_site_spec_for_app(
+                domain,
+                aliases,
+                &effective_root,
+                &config.wwwroot,
+                app.framework,
+                php_fpm_from_tag(app.php_version),
+                app.internal_port,
+                app.ssl_enabled,
+                app.force_https,
+            ) {
+                spec.http3_quic = app.http3_quic;
+                spec.websocket_enabled = app.websocket_enabled;
+                spec.rate_limit_rps = app.rate_limit_rps;
+                map_site_rules_to_spec(
+                    &mut spec,
+                    app.redirects.as_deref(),
+                    app.hotlink_protection.as_ref(),
+                    app.directory_auth.as_deref(),
+                );
+                if let Ok(rendered) = webserver.upsert_and_apply_site(&spec, None).await {
+                    app.url_rewrite_rules = rendered.content;
+                    app.nginx_vhost = rendered.config_path.display().to_string();
+                }
+            }
+        }
+    }
+
+    if !app.systemd_unit.is_empty() {
+        let daemon_dir = resolve_project_source_dir(safe_working, &app.run_sub_dir);
+        let (normalized_exec, rewrite_note) = normalize_zero_node_exec_command(
+            app.framework,
+            &app.exec_command,
+            &daemon_dir,
+            app.internal_port,
+        );
+        if let Some(note) = rewrite_note {
+            app.logs
+                .push(format!("[{}] {note}", Utc::now().to_rfc3339()));
+        }
+        let exec_start = validate_exec_start(&normalized_exec)?;
+        app.exec_command = exec_start.clone();
+
+        let service = ServiceName::parse(&app.systemd_unit)?;
+        let unit_file = service.unit_file_name();
+        let unit_path = config.systemd_unit_dir.join(&unit_file);
+        let mut clean_envs: Vec<(String, String)> = app
+            .env_vars
+            .iter()
+            .filter_map(|e| validate_env_var(e).ok())
+            .collect();
+        ensure_default_js_envs(app.framework, app.internal_port, &mut clean_envs);
+        let env_file_path = write_app_env_file(config, &service, &clean_envs)?;
+        if let Ok(domain) = Domain::parse(&app.domain) {
+            let unit_content = render_systemd_unit_with_env_file(
+                &app.name,
+                &domain,
+                &daemon_dir,
+                &exec_start,
+                app.memory_limit_mb,
+                &clean_envs,
+                Some(&env_file_path),
+            );
+            atomic_write_file(&unit_path, unit_content.as_bytes(), 0o644)?;
+        }
+
+        if webserver
+            .executor()
+            .is_binary_available(AllowedBinary::Systemctl)
+        {
+            let _ = webserver
+                .executor()
+                .run(AllowedBinary::Systemctl, &["daemon-reload"], SYSTEMD_TIMEOUT)
+                .await;
+            let restart_out = webserver
+                .executor()
+                .run(
+                    AllowedBinary::Systemctl,
+                    &["restart", &unit_file],
+                    SYSTEMD_TIMEOUT,
+                )
+                .await?;
+            if !restart_out.success {
+                return Err(PanelError::CommandFailed {
+                    binary: "systemctl",
+                    exit_code: restart_out.exit_code,
+                    stderr: restart_out.stderr,
+                });
+            }
+            if config.is_production() {
+                verify_unit_active_or_journal(webserver.executor().as_ref(), &unit_file).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn inspect_app_zero_node(
+    id: &str,
+    store: &ModuleStore,
+    config: &Config,
+    webserver: &WebServerManager,
+) -> Result<ZeroNodeSourceReport, PanelError> {
+    let app = store
+        .get_app(id)?
+        .ok_or_else(|| PanelError::NotFound(format!("application '{id}' not found")))?;
+    let safe_working = SafePath::under_root(&config.wwwroot, &app.working_dir)?;
+    let source_dir = resolve_project_source_dir(safe_working.as_path(), &app.run_sub_dir);
+    let effective_doc_root =
+        resolve_effective_doc_root(safe_working.as_path(), &app.run_sub_dir, app.framework);
+    let executor = webserver.executor();
+
+    let bun_installed = executor.is_binary_available(AllowedBinary::Bun);
+    let bun_path = if bun_installed {
+        bun_binary_path()
+    } else {
+        String::new()
+    };
+    let tailwind_installed = executor.is_binary_available(AllowedBinary::TailwindCli);
+    let deno_installed = executor.is_binary_available(AllowedBinary::Deno);
+    let shim_dir = resolve_zero_node_shim_dir(config);
+    if bun_installed && !zero_node_shims_present(&shim_dir) {
+        let _ = ensure_zero_node_compat_shims(&shim_dir, Path::new(&bun_path));
+    }
+    let shims_active = bun_installed && zero_node_shims_present(&shim_dir);
+
+    let pkg_info = parse_package_json_info(&source_dir);
+    let has_package_json = pkg_info.is_some();
+    let package_scripts: Vec<String> = pkg_info
+        .as_ref()
+        .map(|p| p.scripts.keys().cloned().collect())
+        .unwrap_or_default();
+    let has_deno_json =
+        source_dir.join("deno.json").is_file() || source_dir.join("deno.jsonc").is_file();
+    let tailwind_pair = find_tailwind_input_output(&source_dir);
+    let has_tailwind_input = tailwind_pair.is_some();
+    let raw_ts_entry = find_raw_ts_entry(&source_dir);
+    let has_raw_ts_entry = raw_ts_entry.is_some();
+    let detected_stack = detect_zero_node_stack(&source_dir, app.framework);
+
+    let effective_build_command = if !app.build_script.trim().is_empty() {
+        translate_zero_node_build_command(&app.build_script)
+            .map(|(_, _, display)| {
+                if has_package_json {
+                    format!("bun install --no-progress && {display}")
+                } else {
+                    display
+                }
+            })
+            .unwrap_or_else(|_| app.build_script.clone())
+    } else if has_package_json {
+        if package_scripts.iter().any(|s| s == "build") {
+            "bun install --no-progress && bun --bun run build".to_string()
+        } else {
+            "bun install --no-progress".to_string()
+        }
+    } else if has_deno_json {
+        "deno task build".to_string()
+    } else if let Some((inp, out)) = &tailwind_pair {
+        format!(
+            "tailwindcss -i {} -o {} --minify",
+            inp.display(),
+            out.display()
+        )
+    } else if let Some(entry) = &raw_ts_entry {
+        format!(
+            "bun build {} --outdir {} --target=browser --minify",
+            entry.display(),
+            source_dir.join("dist").display()
+        )
+    } else if is_rust_runtime(app.framework) {
+        "cargo build --release".to_string()
+    } else {
+        "Static files (no build step required)".to_string()
+    };
+
+    let effective_start_command = if is_static_runtime(app.framework) {
+        format!(
+            "Static files served directly from {}",
+            effective_doc_root.display()
+        )
+    } else if is_php_runtime(app.framework) {
+        "PHP-FPM fastcgi pool".to_string()
+    } else if is_pure_reverse_proxy(app.framework) {
+        format!("Reverse proxy -> 127.0.0.1:{}", app.internal_port)
+    } else {
+        let (norm, _) = normalize_zero_node_exec_command(
+            app.framework,
+            &app.exec_command,
+            &source_dir,
+            app.internal_port,
+        );
+        norm
+    };
+
+    let mut notes = Vec::new();
+    if has_package_json && !bun_installed {
+        notes.push(
+            "Phát hiện package.json nhưng VPS chưa cài Bun. Bật 'Tự động cài Toolchain' hoặc cài Bun trong Kho phần mềm để build/chạy không cần Node.js."
+                .to_string(),
+        );
+    }
+    if has_tailwind_input && !tailwind_installed && !package_scripts.iter().any(|s| s == "build") {
+        notes.push(
+            "Phát hiện tệp Tailwind CSS input nhưng chưa cài Tailwind Standalone CLI (Rust Oxide)."
+                .to_string(),
+        );
+    }
+    if has_deno_json && !deno_installed {
+        notes.push("Phát hiện deno.json nhưng chưa cài Deno 2.".to_string());
+    }
+    if shims_active {
+        notes.push(format!(
+            "Zero-Node compatibility shims (node/npm/npx/pnpm/yarn/bunx -> bun) đang hoạt động tại {}.",
+            shim_dir.display()
+        ));
+    }
+    if source_dir.join(ZERO_NODE_PLACEHOLDER_FILE).is_file() && !has_package_json && !has_deno_json
+    {
+        notes.push(
+            "Website đang chạy trang khởi đầu Zero-Node; hãy tải mã nguồn vào Quản lý Tệp hoặc kéo từ Git rồi bấm Zero-Node Build & Deploy."
+                .to_string(),
+        );
+    }
+
+    let zero_node_ready = if has_package_json || is_js_ssr_runtime(app.framework) {
+        if matches!(app.framework, WebsiteRuntimeType::Deno2) {
+            deno_installed
+        } else {
+            bun_installed
+        }
+    } else if has_tailwind_input {
+        tailwind_installed || bun_installed
+    } else if has_raw_ts_entry {
+        bun_installed
+    } else {
+        true
+    };
+
+    Ok(ZeroNodeSourceReport {
+        app_id: app.id,
+        domain: app.domain,
+        framework: app.framework,
+        zero_node_ready,
+        bun_installed,
+        bun_path,
+        tailwind_installed,
+        deno_installed,
+        shims_active,
+        shim_dir: shim_dir.display().to_string(),
+        source_dir: source_dir.display().to_string(),
+        effective_doc_root: effective_doc_root.display().to_string(),
+        detected_stack,
+        has_package_json,
+        has_deno_json,
+        has_tailwind_input,
+        has_raw_ts_entry,
+        package_scripts,
+        configured_build_script: app.build_script,
+        effective_build_command,
+        effective_start_command,
+        systemd_unit: app.systemd_unit,
+        node_not_required: true,
+        notes,
+    })
+}
+
+pub async fn build_app_zero_node(
+    id: &str,
+    req: ZeroNodeBuildRequest,
+    store: &ModuleStore,
+    config: &Config,
+    webserver: &WebServerManager,
+) -> Result<ZeroNodeBuildResponse, PanelError> {
+    let mut app = store
+        .get_app(id)?
+        .ok_or_else(|| PanelError::NotFound(format!("application '{id}' not found")))?;
+
+    if let Some(ref sub) = req.run_sub_dir {
+        let trimmed = sub.trim();
+        if trimmed.contains("..") || trimmed.contains('\0') {
+            return Err(PanelError::Validation(
+                "runSubDir contains invalid path traversal sequence".to_string(),
+            ));
+        }
+        app.run_sub_dir = trimmed.to_string();
+    }
+    if let Some(ref bs) = req.build_script {
+        let trimmed = bs.trim();
+        if !trimmed.is_empty() {
+            let _ = translate_zero_node_build_command(trimmed)?;
+        }
+        app.build_script = trimmed.to_string();
+    }
+    if let Some(ref ec) = req.exec_command {
+        let trimmed = ec.trim();
+        if !trimmed.is_empty() {
+            let _ = validate_exec_start(trimmed)?;
+            app.exec_command = trimmed.to_string();
+        }
+    }
+
+    let safe_working = SafePath::under_root(&config.wwwroot, &app.working_dir)?;
+    let source_dir = resolve_project_source_dir(safe_working.as_path(), &app.run_sub_dir);
+    let mut run_logs = Vec::new();
+
+    if req.auto_install_toolchain && config.is_production() {
+        let exec = webserver.executor().as_ref();
+        let needs_bun = source_dir.join("package.json").is_file()
+            || find_raw_ts_entry(&source_dir).is_some()
+            || (is_js_ssr_runtime(app.framework)
+                && !matches!(app.framework, WebsiteRuntimeType::Deno2));
+        if needs_bun && !exec.is_binary_available(AllowedBinary::Bun) {
+            run_logs.push(format!(
+                "[{}] Auto-installing Bun (Zero-Node.js runtime & bundler)...",
+                Utc::now().to_rfc3339()
+            ));
+            let _ = crate::modules::extended::software::software_package_action(
+                store, config, exec, "pkg-bun", "install",
+            )
+            .await?;
+        }
+        if find_tailwind_input_output(&source_dir).is_some()
+            && !exec.is_binary_available(AllowedBinary::TailwindCli)
+        {
+            run_logs.push(format!(
+                "[{}] Auto-installing Tailwind CSS v4 Standalone CLI (Rust Oxide)...",
+                Utc::now().to_rfc3339()
+            ));
+            let _ = crate::modules::extended::software::software_package_action(
+                store,
+                config,
+                exec,
+                "pkg-tailwindcss",
+                "install",
+            )
+            .await?;
+        }
+        if (source_dir.join("deno.json").is_file()
+            || source_dir.join("deno.jsonc").is_file()
+            || matches!(app.framework, WebsiteRuntimeType::Deno2))
+            && !exec.is_binary_available(AllowedBinary::Deno)
+        {
+            run_logs.push(format!(
+                "[{}] Auto-installing Deno 2 standalone runtime...",
+                Utc::now().to_rfc3339()
+            ));
+            let _ = crate::modules::extended::software::software_package_action(
+                store, config, exec, "pkg-deno", "install",
+            )
+            .await?;
+        }
+    }
+
+    let app_env_pairs: Vec<(String, String)> = app
+        .env_vars
+        .iter()
+        .map(|e| (e.key.clone(), e.value.clone()))
+        .collect();
+    let outcome = run_zero_node_js_css_build(
+        safe_working.as_path(),
+        &app.run_sub_dir,
+        app.framework,
+        &app.build_script,
+        &app_env_pairs,
+        config,
+        webserver.executor().as_ref(),
+    )
+    .await;
+    run_logs.extend(outcome.logs);
+
+    ensure_wwwroot_ownership(
+        safe_working.as_path(),
+        config,
+        webserver.executor().as_ref(),
+    )
+    .await;
+
+    if outcome.succeeded {
+        sync_app_runtime_after_build(&mut app, safe_working.as_path(), config, webserver).await?;
+        app.last_deploy_time = Utc::now().to_rfc3339();
+        run_logs.push(format!(
+            "[{}] Zero-Node.js build & runtime sync succeeded ({}, {} step(s), source={}).",
+            app.last_deploy_time,
+            outcome.detected_stack,
+            outcome.ran_steps,
+            outcome.source_dir.display()
+        ));
+    } else {
+        run_logs.push(format!(
+            "[{}] Zero-Node.js build finished with errors for {} ({}).",
+            Utc::now().to_rfc3339(),
+            app.domain,
+            outcome.detected_stack
+        ));
+    }
+
+    app.logs.extend(run_logs.clone());
+    store.upsert_app(&app)?;
+
+    let enriched = enrich_app(app, config, webserver).await;
+    let report = inspect_app_zero_node(id, store, config, webserver).await?;
+    Ok(ZeroNodeBuildResponse {
+        success: outcome.succeeded,
+        app: enriched,
+        report,
+        logs: run_logs,
+    })
+}
+
 pub async fn app_action(
     id: &str,
     action: &str,
@@ -2843,13 +4226,22 @@ pub async fn app_action(
 
     if action == "rebuild" {
         let safe_working = SafePath::under_root(&config.wwwroot, &app.working_dir)?;
-        let build_logs = run_zero_node_js_css_build(
+        let app_env_pairs: Vec<(String, String)> = app
+            .env_vars
+            .iter()
+            .map(|e| (e.key.clone(), e.value.clone()))
+            .collect();
+        let outcome = run_zero_node_js_css_build(
             safe_working.as_path(),
+            &app.run_sub_dir,
             app.framework,
+            &app.build_script,
+            &app_env_pairs,
+            config,
             webserver.executor().as_ref(),
         )
         .await;
-        app.logs.extend(build_logs);
+        app.logs.extend(outcome.logs);
         ensure_wwwroot_ownership(
             safe_working.as_path(),
             config,
@@ -2857,74 +4249,26 @@ pub async fn app_action(
         )
         .await;
 
-        if is_static_runtime(app.framework) {
-            if let Ok(domain) = Domain::parse(&app.domain) {
-                let mut aliases = Vec::new();
-                for a in &app.aliases {
-                    if let Ok(d) = Domain::parse(a) {
-                        aliases.push(d);
-                    }
-                }
-                let effective_root = resolve_effective_doc_root(
-                    safe_working.as_path(),
-                    &app.run_sub_dir,
-                    app.framework,
-                );
-                if let Ok(mut spec) = build_site_spec_for_app(
-                    domain,
-                    aliases,
-                    &effective_root,
-                    &config.wwwroot,
-                    app.framework,
-                    php_fpm_from_tag(app.php_version),
-                    app.internal_port,
-                    app.ssl_enabled,
-                    app.force_https,
-                ) {
-                    spec.http3_quic = app.http3_quic;
-                    spec.websocket_enabled = app.websocket_enabled;
-                    spec.rate_limit_rps = app.rate_limit_rps;
-                    map_site_rules_to_spec(
-                        &mut spec,
-                        app.redirects.as_deref(),
-                        app.hotlink_protection.as_ref(),
-                        app.directory_auth.as_deref(),
-                    );
-                    if let Ok(rendered) = webserver.upsert_and_apply_site(&spec, None).await {
-                        app.url_rewrite_rules = rendered.content;
-                        app.nginx_vhost = rendered.config_path.display().to_string();
-                    }
-                }
-            }
+        if !outcome.succeeded {
+            store.upsert_app(&app)?;
+            let last_err = app
+                .logs
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "Zero-Node build failed".to_string());
+            return Err(PanelError::Conflict(format!(
+                "Zero-Node.js rebuild failed for {}: {last_err}",
+                app.domain
+            )));
         }
+
+        sync_app_runtime_after_build(&mut app, safe_working.as_path(), config, webserver).await?;
 
         app.last_deploy_time = Utc::now().to_rfc3339();
         app.logs.push(format!(
-            "[{}] Zero-Node.js rebuild pipeline completed for {} ({:?})",
-            app.last_deploy_time, app.domain, app.framework
+            "[{}] Zero-Node.js rebuild pipeline completed for {} ({})",
+            app.last_deploy_time, app.domain, outcome.detected_stack
         ));
-        if !app.systemd_unit.is_empty()
-            && webserver
-                .executor()
-                .is_binary_available(AllowedBinary::Systemctl)
-        {
-            let service = ServiceName::parse(&app.systemd_unit)?;
-            let unit_file = service.unit_file_name();
-            let restart_out = webserver
-                .executor()
-                .run(AllowedBinary::Systemctl, &["restart", &unit_file], SYSTEMD_TIMEOUT)
-                .await?;
-            if !restart_out.success {
-                return Err(PanelError::CommandFailed {
-                    binary: "systemctl",
-                    exit_code: restart_out.exit_code,
-                    stderr: restart_out.stderr,
-                });
-            }
-            if config.is_production() {
-                verify_unit_active_or_journal(webserver.executor().as_ref(), &unit_file).await?;
-            }
-        }
         store.upsert_app(&app)?;
         return Ok(enrich_app(app, config, webserver).await);
     }
@@ -3040,13 +4384,22 @@ pub async fn git_deploy_app(
         }
     }
 
-    let build_logs = run_zero_node_js_css_build(
+    let app_env_pairs: Vec<(String, String)> = app
+        .env_vars
+        .iter()
+        .map(|e| (e.key.clone(), e.value.clone()))
+        .collect();
+    let outcome = run_zero_node_js_css_build(
         safe_working.as_path(),
+        &app.run_sub_dir,
         app.framework,
+        &app.build_script,
+        &app_env_pairs,
+        config,
         webserver.executor().as_ref(),
     )
     .await;
-    app.logs.extend(build_logs);
+    app.logs.extend(outcome.logs);
     ensure_wwwroot_ownership(
         safe_working.as_path(),
         config,
@@ -3054,46 +4407,20 @@ pub async fn git_deploy_app(
     )
     .await;
 
-    if is_static_runtime(app.framework) {
-        if let Ok(domain) = Domain::parse(&app.domain) {
-            let mut aliases = Vec::new();
-            for a in &app.aliases {
-                if let Ok(d) = Domain::parse(a) {
-                    aliases.push(d);
-                }
-            }
-            let effective_root = resolve_effective_doc_root(
-                safe_working.as_path(),
-                &app.run_sub_dir,
-                app.framework,
-            );
-            if let Ok(mut spec) = build_site_spec_for_app(
-                domain,
-                aliases,
-                &effective_root,
-                &config.wwwroot,
-                app.framework,
-                php_fpm_from_tag(app.php_version),
-                app.internal_port,
-                app.ssl_enabled,
-                app.force_https,
-            ) {
-                spec.http3_quic = app.http3_quic;
-                spec.websocket_enabled = app.websocket_enabled;
-                spec.rate_limit_rps = app.rate_limit_rps;
-                map_site_rules_to_spec(
-                    &mut spec,
-                    app.redirects.as_deref(),
-                    app.hotlink_protection.as_ref(),
-                    app.directory_auth.as_deref(),
-                );
-                if let Ok(rendered) = webserver.upsert_and_apply_site(&spec, None).await {
-                    app.url_rewrite_rules = rendered.content;
-                    app.nginx_vhost = rendered.config_path.display().to_string();
-                }
-            }
-        }
+    if !outcome.succeeded {
+        store.upsert_app(&app)?;
+        let last_err = app
+            .logs
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "Zero-Node build failed during git deploy".to_string());
+        return Err(PanelError::Conflict(format!(
+            "Git deploy build failed for {}: {last_err}",
+            app.domain
+        )));
     }
+
+    sync_app_runtime_after_build(&mut app, safe_working.as_path(), config, webserver).await?;
 
     let git_head_path = safe_working.as_path().join(".git/HEAD");
     let commit_ref = if let Ok(raw_head) = std::fs::read_to_string(&git_head_path) {
@@ -3113,32 +4440,9 @@ pub async fn git_deploy_app(
     app.last_deploy_commit = commit_ref.clone();
     app.last_deploy_time = Utc::now().to_rfc3339();
     app.logs.push(format!(
-        "[{}] Git deploy synced branch '{}' @ commit {}",
-        app.last_deploy_time, app.git_branch, commit_ref
+        "[{}] Git deploy synced branch '{}' @ commit {} ({})",
+        app.last_deploy_time, app.git_branch, commit_ref, outcome.detected_stack
     ));
-
-    if !app.systemd_unit.is_empty()
-        && webserver
-            .executor()
-            .is_binary_available(AllowedBinary::Systemctl)
-    {
-        let service = ServiceName::parse(&app.systemd_unit)?;
-        let unit_file = service.unit_file_name();
-        let restart_out = webserver
-            .executor()
-            .run(AllowedBinary::Systemctl, &["restart", &unit_file], SYSTEMD_TIMEOUT)
-            .await?;
-        if !restart_out.success {
-            return Err(PanelError::CommandFailed {
-                binary: "systemctl",
-                exit_code: restart_out.exit_code,
-                stderr: restart_out.stderr,
-            });
-        }
-        if config.is_production() {
-            verify_unit_active_or_journal(webserver.executor().as_ref(), &unit_file).await?;
-        }
-    }
 
     store.upsert_app(&app)?;
     Ok(enrich_app(app, config, webserver).await)
@@ -3181,6 +4485,7 @@ pub async fn update_app_config(
 
     let domain = Domain::parse(&app.domain)?;
     let safe_working = SafePath::under_root(&config.wwwroot, &app.working_dir)?;
+    let daemon_dir = resolve_project_source_dir(safe_working.as_path(), &app.run_sub_dir);
     if !app.systemd_unit.is_empty() {
         let unit = ServiceName::parse(&app.systemd_unit)?;
         let unit_file = unit.unit_file_name();
@@ -3188,7 +4493,7 @@ pub async fn update_app_config(
         let (normalized_exec, _) = normalize_zero_node_exec_command(
             app.framework,
             &app.exec_command,
-            safe_working.as_path(),
+            &daemon_dir,
             app.internal_port,
         );
         let exec_start = validate_exec_start(&normalized_exec)?;
@@ -3198,7 +4503,7 @@ pub async fn update_app_config(
         let content = render_systemd_unit_with_env_file(
             &app.name,
             &domain,
-            safe_working.as_path(),
+            &daemon_dir,
             &exec_start,
             memory_limit_mb,
             &validated_envs,

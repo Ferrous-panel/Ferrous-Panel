@@ -401,8 +401,61 @@ pub struct DeployWebsiteRequest {
     pub git_repo_url: String,
     #[serde(default)]
     pub git_branch: String,
+    #[serde(default)]
+    pub build_script: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_server_engine: Option<WebServerEngineType>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZeroNodeSourceReport {
+    pub app_id: String,
+    pub domain: String,
+    pub framework: WebsiteRuntimeType,
+    pub zero_node_ready: bool,
+    pub bun_installed: bool,
+    pub bun_path: String,
+    pub tailwind_installed: bool,
+    pub deno_installed: bool,
+    pub shims_active: bool,
+    pub shim_dir: String,
+    pub source_dir: String,
+    pub effective_doc_root: String,
+    pub detected_stack: String,
+    pub has_package_json: bool,
+    pub has_deno_json: bool,
+    pub has_tailwind_input: bool,
+    pub has_raw_ts_entry: bool,
+    pub package_scripts: Vec<String>,
+    pub configured_build_script: String,
+    pub effective_build_command: String,
+    pub effective_start_command: String,
+    pub systemd_unit: String,
+    pub node_not_required: bool,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZeroNodeBuildRequest {
+    #[serde(default)]
+    pub build_script: Option<String>,
+    #[serde(default)]
+    pub exec_command: Option<String>,
+    #[serde(default)]
+    pub run_sub_dir: Option<String>,
+    #[serde(default)]
+    pub auto_install_toolchain: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZeroNodeBuildResponse {
+    pub success: bool,
+    pub app: ManagedApp,
+    pub report: ZeroNodeSourceReport,
+    pub logs: Vec<String>,
 }
 
 impl std::fmt::Debug for DeployWebsiteRequest {
@@ -420,6 +473,7 @@ impl std::fmt::Debug for DeployWebsiteRequest {
             .field("db_password", &"[REDACTED]")
             .field("git_repo_url", &self.git_repo_url)
             .field("git_branch", &self.git_branch)
+            .field("build_script", &self.build_script)
             .finish()
     }
 }

@@ -281,10 +281,19 @@ pub(super) async fn install_zero_node_cli_package(
                     stderr: inst.stderr,
                 });
             }
-            if !Path::new("/usr/bin/node").exists() && !Path::new("/usr/local/bin/node").exists() {
-                let _ = std::os::unix::fs::symlink("/usr/local/bin/bun", "/usr/local/bin/node");
+            let _ = crate::modules::apps::ensure_zero_node_compat_shims(
+                Path::new(crate::modules::apps::ZERO_NODE_SYSTEM_SHIM_DIR),
+                Path::new("/usr/local/bin/bun"),
+            );
+            for shim_name in ["node", "bunx", "npm", "npx", "pnpm", "yarn"] {
+                let usr_bin = Path::new("/usr/bin").join(shim_name);
+                let local_bin = Path::new("/usr/local/bin").join(shim_name);
+                let shim_src = Path::new(crate::modules::apps::ZERO_NODE_SYSTEM_SHIM_DIR).join(shim_name);
+                if !usr_bin.exists() && !local_bin.exists() && shim_src.exists() {
+                    let _ = std::os::unix::fs::symlink(&shim_src, &local_bin);
+                }
             }
-            Ok("Installed standalone Bun native binary -> /usr/local/bin/bun (+ Zero-Node.js compat shim)".to_string())
+            Ok("Installed standalone Bun native binary -> /usr/local/bin/bun (+ full Zero-Node.js shims: node/npm/npx/pnpm/yarn/bunx)".to_string())
         }
         "pkg-tailwindcss" => {
             let tw_arch = if arch == "aarch64" { "arm64" } else { "x64" };

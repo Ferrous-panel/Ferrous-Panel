@@ -56,6 +56,11 @@ fn register_p5_real_routes(cfg: &mut web::ServiceConfig) {
         .route("/apps/{id}/action", web::post().to(apps::app_action))
         .route("/apps/{id}/rebuild", web::post().to(apps::rebuild_app))
         .route("/apps/{id}/git-deploy", web::post().to(apps::git_deploy_app))
+        .route("/apps/{id}/zero-node", web::get().to(apps::get_app_zero_node))
+        .route(
+            "/apps/{id}/zero-node/build",
+            web::post().to(apps::post_app_zero_node_build),
+        )
         .route("/apps/{id}/config", web::put().to(apps::update_app_config))
         .route(
             "/apps/{id}/site-settings",

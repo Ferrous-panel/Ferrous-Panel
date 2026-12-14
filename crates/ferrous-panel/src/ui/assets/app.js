@@ -122,6 +122,7 @@ export const CAP_SOFTWARE_PKG_MAP = {
   certbot: { pkgIds: ['pkg-certbot'], label: 'Cài Certbot (1-Click)' },
   ssl_certbot: { pkgIds: ['pkg-certbot'], label: 'Cài Certbot (1-Click)' },
   nginx: { pkgIds: ['pkg-nginx'], label: 'Cài Nginx (1-Click)' },
+  zero_node_toolchain: { pkgIds: ['pkg-bun', 'pkg-tailwindcss'], label: 'Cài Bun + Tailwind (Zero-Node)' },
 };
 
 export async function installCapabilityPackages(capIds) {

@@ -665,6 +665,46 @@ pub async fn probe_capabilities(
         "Use UFW + Fail2ban + sysctl SYN cookies for production DDoS protection".to_string(),
     );
 
+    // 20. Zero-Node.js Deployed App Toolchain (Bun + Tailwind Oxide + Deno + compat shims)
+    let bun_bin = executor.is_binary_available(AllowedBinary::Bun);
+    let tw_bin = executor.is_binary_available(AllowedBinary::TailwindCli);
+    let deno_bin = executor.is_binary_available(AllowedBinary::Deno);
+    let shims_dir = std::path::Path::new(crate::modules::apps::ZERO_NODE_SYSTEM_SHIM_DIR);
+    let shims_ok = bun_bin
+        && ["node", "npm", "npx", "pnpm", "yarn", "bunx"]
+            .iter()
+            .all(|s| shims_dir.join(s).exists());
+    push_cap(
+        &mut features,
+        "zero_node_toolchain",
+        "Zero-Node.js App Runtime & Bundler (Bun + Tailwind Oxide)",
+        "webserver",
+        if bun_bin && tw_bin {
+            CapabilityStatus::Ready
+        } else if bun_bin || tw_bin || deno_bin {
+            CapabilityStatus::Degraded
+        } else {
+            CapabilityStatus::Unavailable
+        },
+        if bun_bin && tw_bin {
+            format!(
+                "Bun + Tailwind CSS v4 (Rust Oxide){} ready for deployed web/app source code (zero Node.js required)",
+                if shims_ok { " + node/npm/npx/pnpm/yarn shims" } else { "" }
+            )
+        } else if bun_bin {
+            "Bun installed (JS/TS builds & SSR ready), Tailwind CSS v4 standalone CLI missing".to_string()
+        } else if tw_bin {
+            "Tailwind CSS v4 CLI installed, Bun runtime missing for package.json / JS/TS app builds".to_string()
+        } else {
+            "Missing Bun and Tailwind CSS v4 standalone CLI for Zero-Node.js web/app builds".to_string()
+        },
+        if bun_bin && tw_bin {
+            String::new()
+        } else {
+            "Bấm 'Cài Bun + Tailwind (1-Click)' hoặc chạy: sudo bash update.sh".to_string()
+        },
+    );
+
     CapabilitiesReport {
         mode: config.mode.as_str().to_string(),
         checked_at: Utc::now().to_rfc3339(),

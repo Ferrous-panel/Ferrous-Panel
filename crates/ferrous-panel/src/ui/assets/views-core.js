@@ -250,7 +250,10 @@ const RUNTIME_GROUPS = [
       'Nuxt 3 (Vue 3 SSR)',
       'SvelteKit 2 (Svelte 5)',
       'Astro 5 (Hybrid / Static)',
+      'Remix / React Router v7',
+      'NestJS 10 (TypeScript API)',
       'Bun / ElysiaJS (TypeScript)',
+      'Deno 2 (TypeScript / Fresh)',
     ],
   },
   {
@@ -433,6 +436,7 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
             <td class="right">
               <div class="row" style="justify-content:flex-end;gap:5px;flex-wrap:nowrap">
                 <button type="button" class="btn btn-sm" data-app-files="${esc(a.id)}">${esc(t('Tệp', 'Files'))}</button>
+                ${!isReverseProxyFramework(a.framework) ? `<button type="button" class="btn btn-sm" data-app-zeronode="${esc(a.id)}" title="${esc(t('Kiểm tra & Build mã nguồn bằng Bun + Tailwind Oxide (Zero-Node)', 'Inspect & Build app source with Bun + Tailwind Oxide (Zero-Node)'))}">⚡ Zero-Node</button>` : ''}
                 ${dbTool ? `<a class="btn btn-sm" href="${esc(dbTool.href)}" target="_blank" rel="noopener noreferrer">${esc(dbTool.label)}</a>` : ''}
                 <button type="button" class="btn btn-sm ${a.sslEnabled ? '' : 'btn-primary'}" data-app-ssl="${esc(a.id)}">SSL</button>
                 <button type="button" class="btn btn-sm" data-app-settings="${esc(a.id)}">${esc(t('Cài đặt', 'Settings'))}</button>
@@ -493,6 +497,13 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
         state.selectedFileAppId = targetId;
         try { sessionStorage.setItem('fp_files_app_id', targetId); } catch (_) {}
         navigate('files');
+      });
+    });
+
+    tbodyEl.querySelectorAll('[data-app-zeronode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const appItem = appList.find((x) => x.id === btn.dataset.appZeronode);
+        if (appItem) openZeroNodeModal(appItem, () => renderApps(container));
       });
     });
 
@@ -559,6 +570,11 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
         if (!isReverseProxyFramework(appItem.framework)) {
           menuItems.push({ sep: true });
           menuItems.push({
+            label: t('⚡ Zero-Node Build & Runtime Inspector', '⚡ Zero-Node Build & Runtime Inspector'),
+            hint: 'Bun / Tailwind',
+            onClick: () => openZeroNodeModal(appItem, () => renderApps(container)),
+          });
+          menuItems.push({
             label: t('Build lại ứng dụng (Rebuild)', 'Rebuild Application'),
             onClick: () => runBackgroundJob(appItem, 'rebuild'),
           });
@@ -614,7 +630,7 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
         </div>
       </div>
 
-      ${capBannerHtml(['ssl_certbot'])}
+      ${capBannerHtml(['ssl_certbot', 'zero_node_toolchain'])}
 
       ${activeTab === 'sites' ? `
         <section class="surface">
@@ -1583,6 +1599,213 @@ function openSiteSettingsModal(app, container) {
   });
 }
 
+function openZeroNodeModal(app, onRefresh) {
+  const isStaticPhp = isStaticOrPhpFramework(app.framework);
+  openModal(
+    t(`⚡ Zero-Node Build & Runtime: ${app.domain}`, `⚡ Zero-Node Build & Runtime: ${app.domain}`),
+    `<div id="zn-modal-root"><div class="empty-state">${esc(t('Đang quét mã nguồn và toolchain Zero-Node trên máy chủ…', 'Inspecting deployed source code and Zero-Node toolchain…'))}</div></div>`,
+    {
+      large: true,
+      onMount(body) {
+        const root = body.querySelector('#zn-modal-root');
+        let lastLogs = [];
+
+        function renderReport(report, currentApp = app) {
+          if (!root) return;
+          const scripts = Array.isArray(report.packageScripts) ? report.packageScripts : [];
+          const notes = Array.isArray(report.notes) ? report.notes : [];
+          const bunBadge = report.bunInstalled
+            ? `<span class="badge badge-ok" title="${esc(report.bunPath || '')}">Bun ✓</span>`
+            : `<span class="badge badge-warn">Bun ✕</span>`;
+          const twBadge = report.tailwindInstalled
+            ? `<span class="badge badge-ok">Tailwind Oxide ✓</span>`
+            : `<span class="badge badge-muted">Tailwind Oxide —</span>`;
+          const denoBadge = report.denoInstalled
+            ? `<span class="badge badge-ok">Deno 2 ✓</span>`
+            : `<span class="badge badge-muted">Deno 2 —</span>`;
+          const shimBadge = report.shimsActive
+            ? `<span class="badge badge-ok" title="${esc(report.shimDir || '')}">Shims (node/npm/npx/pnpm/yarn/bunx) ✓</span>`
+            : `<span class="badge badge-warn" title="${esc(report.shimDir || '')}">Shims (node/npm/pnpm/yarn) ✕</span>`;
+          const readyBadge = report.zeroNodeReady
+            ? `<span class="badge badge-ok">${esc(t('Zero-Node Sẵn sàng', 'Zero-Node Ready'))}</span>`
+            : `<span class="badge badge-warn">${esc(t('Thiếu Toolchain — có thể tự cài khi build', 'Missing Toolchain — auto-installable'))}</span>`;
+
+          const detectedBadges = [
+            report.hasPackageJson ? '<span class="badge badge-ok">package.json</span>' : '',
+            report.hasDenoJson ? '<span class="badge badge-ok">deno.json</span>' : '',
+            report.hasTailwindInput ? '<span class="badge badge-ok">Tailwind CSS</span>' : '',
+            report.hasRawTsEntry ? '<span class="badge badge-ok">Raw TS/JSX</span>' : '',
+          ].filter(Boolean).join(' ') || `<span class="badge badge-muted">${esc(t('Chưa thấy file nguồn JS/TS/CSS', 'No JS/TS/CSS entry detected yet'))}</span>`;
+
+          root.innerHTML = `
+            <div class="surface-subtle" style="padding:12px 14px;margin-bottom:12px">
+              <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px">
+                <div>
+                  <strong>${esc(t('Trạng thái Toolchain Zero-Node (không cần Node.js)', 'Zero-Node Toolchain Status (No Node.js required)'))}</strong>
+                  <div class="meta-line" style="margin-top:2px">
+                    <span>Stack: <strong>${esc(report.detectedStack || currentApp.framework)}</strong></span>
+                    <span>·</span>
+                    <span>${esc(t('Thư mục nguồn', 'Source'))}: <code class="mono">${esc(report.sourceDir || currentApp.workingDir)}</code></span>
+                  </div>
+                </div>
+                <div>${readyBadge}</div>
+              </div>
+              <div class="row" style="flex-wrap:wrap;gap:6px;margin-bottom:8px">
+                ${bunBadge}
+                ${twBadge}
+                ${denoBadge}
+                ${shimBadge}
+              </div>
+              <div class="meta-line" style="flex-wrap:wrap;gap:6px">
+                <span>${esc(t('Web Root thực tế', 'Effective Web Root'))}: <code class="mono">${esc(report.effectiveDocRoot || currentApp.workingDir)}</code></span>
+                ${report.systemdUnit ? `<span>·</span><span>Systemd: <code class="mono">${esc(report.systemdUnit)}</code></span>` : ''}
+              </div>
+              <div class="row" style="flex-wrap:wrap;gap:6px;margin-top:8px">
+                ${detectedBadges}
+              </div>
+              ${scripts.length ? `
+                <div style="margin-top:8px">
+                  <div class="muted" style="font-size:12px;margin-bottom:4px">${esc(t('Scripts trong package.json (bấm để chọn làm lệnh build):', 'Detected package.json scripts (click to use as build command):'))}</div>
+                  <div class="row" style="flex-wrap:wrap;gap:5px">
+                    ${scripts.map((s) => `<button type="button" class="btn btn-sm mono" data-zn-script="${esc(s)}">bun run ${esc(s)}</button>`).join('')}
+                  </div>
+                </div>
+              ` : ''}
+              <div class="meta-line" style="margin-top:8px;flex-wrap:wrap;gap:8px">
+                <span>${esc(t('Build hiện hành', 'Effective Build'))}: <code class="mono">${esc(report.effectiveBuildCommand || 'auto')}</code></span>
+                <span>·</span>
+                <span>${esc(t('Start hiện hành', 'Effective Start'))}: <code class="mono">${esc(report.effectiveStartCommand || 'static / vhost')}</code></span>
+              </div>
+              ${notes.length ? `
+                <ul style="margin:8px 0 0 18px;padding:0;font-size:12px;color:var(--text-secondary)">
+                  ${notes.map((n) => `<li>${esc(n)}</li>`).join('')}
+                </ul>
+              ` : ''}
+            </div>
+
+            <form id="zn-build-form">
+              <div id="zn-err"></div>
+              <div class="form-grid">
+                <div class="field">
+                  <label>${esc(t('Lệnh Build tùy chỉnh (để trống = tự nhận, chấp nhận npm/pnpm/yarn/bun/tailwindcss)', 'Custom Build Command (blank = auto-detect; accepts npm/pnpm/yarn/bun/tailwindcss)'))}</label>
+                  <input class="input mono" id="zn-build-script" name="buildScript" value="${esc(report.configuredBuildScript || currentApp.buildScript || '')}" placeholder="npm run build / bun run build / tailwindcss -i src/input.css -o dist/output.css --minify" />
+                </div>
+                <div class="field">
+                  <label>${esc(t('Thư mục dự án con (Monorepo Subdir — ví dụ: frontend, apps/web)', 'Project Subdirectory (Monorepo — e.g. frontend, apps/web)'))}</label>
+                  <input class="input mono" id="zn-run-subdir" name="runSubDir" value="${esc(currentApp.runSubDir || '')}" placeholder="(để trống = thư mục gốc website)" />
+                </div>
+                ${!isStaticPhp ? `
+                  <div class="field" style="grid-column:1 / -1">
+                    <label>${esc(t('Lệnh khởi chạy SSR/API (tự dịch node/npm/pnpm/yarn/tsx → Bun)', 'SSR/API Start Command (auto-translates node/npm/pnpm/yarn/tsx → Bun)'))}</label>
+                    <input class="input mono" id="zn-exec-cmd" name="execCommand" value="${esc(currentApp.execCommand || '')}" placeholder="${esc(report.effectiveStartCommand || 'bun run start')}" />
+                  </div>
+                ` : ''}
+              </div>
+              <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:10px;margin-top:10px">
+                <label class="checkbox-row">
+                  <input type="checkbox" name="autoInstallToolchain" id="zn-auto-install" ${report.zeroNodeReady ? '' : 'checked'} />
+                  <span>${esc(t('Tự động cài Bun + Tailwind Oxide + Shims nếu máy chủ chưa có', 'Auto-install Bun + Tailwind Oxide + Shims if missing'))}</span>
+                </label>
+                <div class="row" style="gap:8px">
+                  <button type="button" class="btn" id="zn-refresh-btn">↻ ${esc(t('Quét lại mã nguồn', 'Re-scan Source'))}</button>
+                  <button type="submit" class="btn btn-primary" id="zn-run-btn">⚡ ${esc(t('Build & Đồng bộ Zero-Node', 'Zero-Node Build & Sync'))}</button>
+                </div>
+              </div>
+            </form>
+
+            <div style="margin-top:12px">
+              <div class="muted" style="font-size:12px;margin-bottom:4px">${esc(t('Nhật ký Build & Đồng bộ Runtime', 'Build & Runtime Sync Logs'))}</div>
+              <pre id="zn-log-pre" class="code-box mono" style="max-height:240px;overflow:auto;white-space:pre-wrap;margin:0">${esc(lastLogs.length ? lastLogs.join('\n') : t('Chưa chạy build trong phiên này. Nhấn "Build & Đồng bộ Zero-Node" sau khi upload hoặc sửa mã nguồn.', 'No build run in this session yet. Click "Zero-Node Build & Sync" after uploading or editing source files.'))}</pre>
+            </div>
+          `;
+
+          root.querySelectorAll('[data-zn-script]').forEach((chip) => {
+            chip.addEventListener('click', () => {
+              const inp = root.querySelector('#zn-build-script');
+              if (inp) {
+                inp.value = `bun run ${chip.dataset.znScript}`;
+                inp.focus();
+              }
+            });
+          });
+
+          root.querySelector('#zn-refresh-btn')?.addEventListener('click', (ev) => {
+            withBusy(ev.currentTarget, () => loadReport());
+          });
+
+          root.querySelector('#zn-build-form')?.addEventListener('submit', async (ev) => {
+            ev.preventDefault();
+            const runBtn = root.querySelector('#zn-run-btn');
+            const errEl = root.querySelector('#zn-err');
+            const logPre = root.querySelector('#zn-log-pre');
+            if (errEl) {
+              errEl.className = '';
+              errEl.textContent = '';
+            }
+            if (logPre) {
+              logPre.textContent = t(
+                'Đang cài gói (bun install), biên dịch mã nguồn (Bun / Tailwind Oxide) và đồng bộ vhost / systemd…',
+                'Installing dependencies (bun install), building source (Bun / Tailwind Oxide), and syncing vhost / systemd…',
+              );
+            }
+            await withBusy(runBtn, async () => {
+              const fd = new FormData(ev.target);
+              try {
+                const payload = {
+                  buildScript: String(fd.get('buildScript') || '').trim(),
+                  runSubDir: String(fd.get('runSubDir') || '').trim(),
+                  autoInstallToolchain: fd.get('autoInstallToolchain') === 'on',
+                };
+                if (!isStaticPhp) {
+                  payload.execCommand = String(fd.get('execCommand') || '').trim();
+                }
+                const res = await api(
+                  'POST',
+                  `/api/apps/${encodeURIComponent(currentApp.id)}/zero-node/build`,
+                  payload,
+                  { timeoutMs: 300000, keepAlive: true },
+                );
+                lastLogs = Array.isArray(res.logs) ? res.logs : [];
+                renderReport(res.report, res.app || currentApp);
+                if (res.success) {
+                  toast(t(`Đã build & đồng bộ Zero-Node thành công cho ${currentApp.domain}.`, `Zero-Node build & sync succeeded for ${currentApp.domain}.`));
+                } else {
+                  toast(t(`Build Zero-Node có cảnh báo/lỗi — xem nhật ký bên dưới.`, `Zero-Node build reported errors — see logs below.`), 'err');
+                }
+                if (typeof onRefresh === 'function') {
+                  try { await onRefresh(); } catch (_) {}
+                }
+              } catch (err) {
+                if (errEl) {
+                  errEl.className = 'alert-err';
+                  errEl.textContent = err.message || t('Build Zero-Node thất bại.', 'Zero-Node build failed.');
+                }
+                if (logPre) {
+                  logPre.textContent = err.message || String(err);
+                }
+                toast(err.message, 'err');
+              }
+            });
+          });
+        }
+
+        async function loadReport() {
+          try {
+            const report = await api('GET', `/api/apps/${encodeURIComponent(app.id)}/zero-node`);
+            renderReport(report, app);
+          } catch (err) {
+            if (root) {
+              root.innerHTML = `<div class="alert-err">${esc(err.message || t('Không thể kiểm tra cấu hình Zero-Node.', 'Failed to inspect Zero-Node state.'))}</div>`;
+            }
+          }
+        }
+
+        loadReport();
+      },
+    },
+  );
+}
+
 function suggestNextInternalPort(existingApps = []) {
   const reserved = new Set([22, 25, 53, 80, 443, 888, 3306, 5050, 5432, 6379, 8443]);
   const panelPort = Number(state.boot?.panelPort || 8443);
@@ -1643,10 +1866,21 @@ function openDeployModal(container, existingApps = []) {
           <label>${esc(t('Nhánh Git (Branch — để trống = tự nhận main/master)', 'Git Branch (blank = auto-detect main/master)'))}</label>
           <input class="input mono" name="gitBranch" placeholder="main" value="main" />
         </div>
+        <div class="field" id="deploy-build-field">
+          <label>${esc(t('Lệnh Build tùy chỉnh (Zero-Node — tùy chọn)', 'Custom Build Command (Zero-Node — optional)'))}</label>
+          <input class="input mono" id="deploy-build-input" name="buildScript" placeholder="${esc(t('để trống = tự build bằng Bun / Tailwind Oxide', 'blank = auto-build with Bun / Tailwind Oxide'))}" />
+        </div>
         <div class="field" id="deploy-subdir-field">
-          <label>${esc(t('Thư mục chạy con (Subdirectory — ví dụ: public / dist)', 'Subdirectory (optional — e.g. public / dist)'))}</label>
+          <label>${esc(t('Thư mục chạy con (Subdirectory — ví dụ: public / dist / frontend)', 'Subdirectory (optional — e.g. public / dist / frontend)'))}</label>
           <input class="input mono" id="deploy-subdir-input" name="runSubDir" placeholder="(để trống = thư mục gốc)" />
         </div>
+      </div>
+
+      <div id="deploy-zn-hint" class="alert-info" style="margin-top:8px">
+        ${esc(t(
+          '⚡ Zero-Node Full-Stack: Mã nguồn Vite/React/Vue/Next/Nuxt/SvelteKit/Astro/Tailwind/PHP+Vite đều tự động cài gói & biên dịch bằng Bun + Tailwind Oxide + shim node/npm/npx/pnpm/yarn/bunx (không cần Node.js). Nếu chưa có link Git, bạn cứ tạo site rồi upload mã nguồn trong Quản lý Tệp và bấm "⚡ Zero-Node Build".',
+          '⚡ Zero-Node Full-Stack: Deployed Vite/React/Vue/Next/Nuxt/SvelteKit/Astro/Tailwind/PHP+Vite sources are built & run automatically with Bun + Tailwind Oxide + node/npm/npx/pnpm/yarn/bunx shims (no Node.js needed). Without a Git URL, create the site, upload code in File Manager, and click "⚡ Zero-Node Build".',
+        ))}
       </div>
 
       <div id="deploy-rp-hint" class="alert-info" style="display:none;margin-top:8px">
@@ -1708,10 +1942,12 @@ function openDeployModal(container, existingApps = []) {
       const execInp = body.querySelector('#deploy-exec-input');
       const gitField = body.querySelector('#deploy-git-field');
       const branchField = body.querySelector('#deploy-branch-field');
+      const buildField = body.querySelector('#deploy-build-field');
       const subdirField = body.querySelector('#deploy-subdir-field');
       const subdirInp = body.querySelector('#deploy-subdir-input');
       const wsWrap = body.querySelector('#deploy-ws-chk-wrap');
       const rpHint = body.querySelector('#deploy-rp-hint');
+      const znHint = body.querySelector('#deploy-zn-hint');
 
       nameInp?.addEventListener('input', () => {
         nameInp.dataset.touched = nameInp.value.trim() ? '1' : '';
@@ -1743,8 +1979,10 @@ function openDeployModal(container, existingApps = []) {
           if (execField) execField.style.display = 'none';
           if (wsWrap) wsWrap.style.display = 'none';
           if (rpHint) rpHint.style.display = 'none';
+          if (znHint) znHint.style.display = 'block';
           if (gitField) gitField.style.display = '';
           if (branchField) branchField.style.display = '';
+          if (buildField) buildField.style.display = '';
           if (subdirField) subdirField.style.display = '';
           if (subdirInp) {
             subdirInp.placeholder = lower.includes('php')
@@ -1758,9 +1996,11 @@ function openDeployModal(container, existingApps = []) {
           if (execField) execField.style.display = 'none';
           if (gitField) gitField.style.display = 'none';
           if (branchField) branchField.style.display = 'none';
+          if (buildField) buildField.style.display = 'none';
           if (subdirField) subdirField.style.display = 'none';
           if (wsWrap) wsWrap.style.display = '';
           if (rpHint) rpHint.style.display = 'block';
+          if (znHint) znHint.style.display = 'none';
         } else {
           if (portField) portField.style.display = '';
           if (portLabel) portLabel.textContent = t('Cổng nội bộ (để 0 = tự cấp cổng trống)', 'Internal Port (0 = auto-assign free port)');
@@ -1768,9 +2008,14 @@ function openDeployModal(container, existingApps = []) {
           if (execField) execField.style.display = '';
           if (gitField) gitField.style.display = '';
           if (branchField) branchField.style.display = '';
+          if (buildField) buildField.style.display = '';
           if (subdirField) subdirField.style.display = '';
           if (wsWrap) wsWrap.style.display = '';
           if (rpHint) rpHint.style.display = 'none';
+          if (znHint) {
+            const isNative = lower.includes('python') || lower.includes('go') || lower.includes('rust') || lower.includes('axum') || lower.includes('actix');
+            znHint.style.display = isNative ? 'none' : 'block';
+          }
           if (execInp) {
             if (lower.includes('python')) {
               execInp.placeholder = 'uvicorn main:app --host 127.0.0.1 --port $PORT';
@@ -1778,6 +2023,8 @@ function openDeployModal(container, existingApps = []) {
               execInp.placeholder = './app (hoặc để trống = tự nhận binary Go)';
             } else if (lower.includes('rust') || lower.includes('axum') || lower.includes('actix')) {
               execInp.placeholder = './target/release/app (để trống = tự nhận)';
+            } else if (lower.includes('deno')) {
+              execInp.placeholder = 'deno task start (để trống = tự nhận từ deno.json)';
             } else {
               execInp.placeholder = t('(để trống = tự nhận từ package.json / Bun)', '(blank = auto-detect from package.json / Bun)');
             }
@@ -1880,6 +2127,7 @@ function openDeployModal(container, existingApps = []) {
               ftpUser: '',
               gitRepoUrl,
               gitBranch: String(fd.get('gitBranch') || '').trim() || 'main',
+              buildScript: isRp ? '' : String(fd.get('buildScript') || '').trim(),
             }, { timeoutMs: 240000, keepAlive: true });
             closeModal({ force: true });
             toast(
@@ -2142,6 +2390,7 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
           </select>
           <button type="button" class="btn btn-sm" id="fm-new-file">+ ${esc(t('Tạo tệp', 'New File'))}</button>
           <button type="button" class="btn btn-sm" id="fm-new-dir">+ ${esc(t('Tạo thư mục', 'New Folder'))}</button>
+          ${activeApp && !isReverseProxyFramework(activeApp.framework) ? `<button type="button" class="btn btn-sm" id="fm-zero-node-btn" title="${esc(t('Cài gói & Build mã nguồn bằng Bun + Tailwind Oxide (Zero-Node) ngay sau khi tải lên', 'Install & Build uploaded source code with Bun + Tailwind Oxide (Zero-Node)'))}">⚡ ${esc(t('Zero-Node Build', 'Zero-Node Build'))}</button>` : ''}
           <button type="button" class="btn btn-sm" id="fm-compress-btn">${esc(t('Nén .zip', 'Compress .zip'))}</button>
           <button type="button" class="btn btn-sm" id="fm-remote-dl-btn">${esc(t('Tải từ URL', 'Fetch URL'))}</button>
           <button type="button" class="btn btn-sm" id="fm-chmod-btn" title="0755 dirs / 0644 files">${esc(t('Chuẩn hóa Quyền', 'Reset Perms'))}</button>
@@ -2579,6 +2828,9 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
 
     document.getElementById('fm-new-file')?.addEventListener('click', () => openCreateNodeModal('file'));
     document.getElementById('fm-new-dir')?.addEventListener('click', () => openCreateNodeModal('directory'));
+    document.getElementById('fm-zero-node-btn')?.addEventListener('click', () => {
+      if (activeApp) openZeroNodeModal(activeApp, () => loadNodes());
+    });
 
     document.getElementById('fm-compress-btn')?.addEventListener('click', () => {
       openModal(t('Nén thư mục thành .zip', 'Compress Directory (.zip)'), `

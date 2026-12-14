@@ -741,7 +741,63 @@ install -m 0755 "${TMP_DIR}/bun-dl/bun-linux-${bun_arch}/bun" /usr/local/bin/bun
 else echo -e "${RED}[ERROR] Failed to unpack Bun.${NC}" >&2; exit 1; fi
 fi
 fi
-[ -x /usr/local/bin/bun ] && ! command -v node >/dev/null 2>&1 && ln -sf /usr/local/bin/bun /usr/local/bin/node || true
+if [ -x /usr/local/bin/bun ]; then
+local zn_dir="/usr/local/lib/ferrous-zero-node/bin"
+mkdir -p "${zn_dir}" && chmod 0755 "${zn_dir}"
+ln -sf /usr/local/bin/bun "${zn_dir}/node"
+ln -sf /usr/local/bin/bun "${zn_dir}/bunx"
+printf '#!/bin/sh\nexec /usr/local/bin/bun --bun x "$@"\n' > "${zn_dir}/npx"
+cat > "${zn_dir}/npm" <<'EOF_ZN_NPM'
+#!/bin/sh
+cmd="${1:-}"
+case "$cmd" in
+  -v|--version) echo "10.9.0-ferrous-zero-node"; exit 0 ;;
+  ci) shift; exec /usr/local/bin/bun install --frozen-lockfile --no-progress ;;
+  install|i|add)
+    shift
+    if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then
+      exec /usr/local/bin/bun add "$@"
+    fi
+    exec /usr/local/bin/bun install --no-progress
+    ;;
+  run) shift; exec /usr/local/bin/bun --bun run "$@" ;;
+  start) shift; exec /usr/local/bin/bun --bun run start "$@" ;;
+  test) shift; exec /usr/local/bin/bun --bun run test "$@" ;;
+  exec) shift; exec /usr/local/bin/bun --bun x "$@" ;;
+  *) exec /usr/local/bin/bun --bun "$@" ;;
+esac
+EOF_ZN_NPM
+cat > "${zn_dir}/pnpm" <<'EOF_ZN_PNPM'
+#!/bin/sh
+cmd="${1:-}"
+case "$cmd" in
+  -v|--version) echo "9.15.0-ferrous-zero-node"; exit 0 ;;
+  ""|install|i) [ $# -gt 0 ] && shift; exec /usr/local/bin/bun install --no-progress ;;
+  add) shift; exec /usr/local/bin/bun add "$@" ;;
+  remove|rm|uninstall) shift; exec /usr/local/bin/bun remove "$@" ;;
+  dlx|exec) shift; exec /usr/local/bin/bun --bun x "$@" ;;
+  run) shift; exec /usr/local/bin/bun --bun run "$@" ;;
+  *) exec /usr/local/bin/bun --bun run "$@" ;;
+esac
+EOF_ZN_PNPM
+cat > "${zn_dir}/yarn" <<'EOF_ZN_YARN'
+#!/bin/sh
+cmd="${1:-}"
+case "$cmd" in
+  -v|--version) echo "1.22.22-ferrous-zero-node"; exit 0 ;;
+  ""|install) [ $# -gt 0 ] && shift; exec /usr/local/bin/bun install --no-progress ;;
+  add) shift; exec /usr/local/bin/bun add "$@" ;;
+  remove) shift; exec /usr/local/bin/bun remove "$@" ;;
+  dlx|exec) shift; exec /usr/local/bin/bun --bun x "$@" ;;
+  run) shift; exec /usr/local/bin/bun --bun run "$@" ;;
+  *) exec /usr/local/bin/bun --bun run "$@" ;;
+esac
+EOF_ZN_YARN
+chmod 0755 "${zn_dir}/npx" "${zn_dir}/npm" "${zn_dir}/pnpm" "${zn_dir}/yarn"
+for _shim in node bunx npm npx pnpm yarn; do
+! command -v "${_shim}" >/dev/null 2>&1 && ln -sf "${zn_dir}/${_shim}" "/usr/local/bin/${_shim}" || true
+done
+fi
 if [ ! -x /usr/local/bin/tailwindcss ]; then
 echo -e "${CYAN}[*] Installing Tailwind CSS v4 CLI...${NC}"
 mkdir -p "${TMP_DIR}/tw-dl"
