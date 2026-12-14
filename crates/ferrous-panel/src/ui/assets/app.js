@@ -6,12 +6,15 @@ import { renderSecurity, renderOptimizer, renderSsh, renderSettingsJobs, renderS
 
 export { getLang, isEn, t };
 
-const TOKEN_KEY = 'fp_session_token';
 const THEME_KEY = 'fp_theme';
+try {
+  sessionStorage.removeItem('fp_session_token');
+  localStorage.removeItem('fp_session_token');
+} catch (_) {}
 
 export const state = window.__FP_STATE__ || (window.__FP_STATE__ = {
   boot: readBootConfig(),
-  token: sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY) || '',
+  csrfToken: '',
   user: null,
   route: 'overview',
   renderedRoute: null,
@@ -640,9 +643,8 @@ export async function api(
         'Accept': responseType === 'blob' ? '*/*' : 'application/json',
         'X-Requested-With': 'FerrousPanel-UI',
       };
-      if (state.token) {
-        headers['Authorization'] = `Bearer ${state.token}`;
-        headers['X-FP-Session'] = state.token;
+      if (state.csrfToken && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(upperMethod)) {
+        headers['X-CSRF-Token'] = state.csrfToken;
       }
 
       const reqCtrl = new AbortController();
@@ -730,9 +732,11 @@ export async function api(
           state.viewAbortController = null;
         }
         state.user = null;
-        state.token = '';
-        sessionStorage.removeItem(TOKEN_KEY);
-        localStorage.removeItem(TOKEN_KEY);
+        state.csrfToken = '';
+        try {
+          sessionStorage.removeItem('fp_session_token');
+          localStorage.removeItem('fp_session_token');
+        } catch (_) {}
         renderLogin('Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.');
         throw new Error('Unauthorized');
       }
@@ -1114,15 +1118,17 @@ export async function handleLogout() {
     state.viewAbortController = null;
   }
   try {
-    await api('POST', '/api/auth/logout', { token: state.token || null }, { keepAlive: true, timeoutMs: 8000 });
+    await api('POST', '/api/auth/logout', {}, { keepAlive: true, timeoutMs: 8000 });
   } catch (_) {
     // clear local session regardless
   }
-  state.token = '';
+  state.csrfToken = '';
   state.user = null;
   state.capabilities = null;
-  sessionStorage.removeItem(TOKEN_KEY);
-  localStorage.removeItem(TOKEN_KEY);
+  try {
+    sessionStorage.removeItem('fp_session_token');
+    localStorage.removeItem('fp_session_token');
+  } catch (_) {}
   toast('Đã đăng xuất khỏi FerrousPanel.');
   renderLogin();
 }
@@ -1172,7 +1178,7 @@ function renderShell() {
         <nav class="nav-scroll" aria-label="${esc(t('Điều hướng chính', 'Main navigation'))}">${navHtml}</nav>
         <div class="sidebar-foot">
           <div class="sidebar-mobile-actions">
-            <a class="btn btn-sm" href="/FPDatabase/${state.token ? `?fp_sso=${encodeURIComponent(state.token)}` : ''}" target="_blank" rel="noopener">FPSql &amp; Database</a>
+            <a class="btn btn-sm" href="/FPDatabase/" target="_blank" rel="noopener">FPSql &amp; Database</a>
             <button type="button" class="btn btn-sm" id="sidebar-lang-btn">${esc(langBtnLabel)}</button>
             <button type="button" class="btn btn-sm" id="sidebar-theme-btn">${esc(themeLabel)}</button>
           </div>
@@ -1206,7 +1212,7 @@ function renderShell() {
               <span>${esc(t('Tìm nhanh…', 'Quick Jump…'))}</span>
               <span class="kbd-hint">Ctrl+K</span>
             </button>
-            <a class="btn btn-sm hide-mobile" href="/FPDatabase/${state.token ? `?fp_sso=${encodeURIComponent(state.token)}` : ''}" target="_blank" rel="noopener">FPSql &amp; Database</a>
+            <a class="btn btn-sm hide-mobile" href="/FPDatabase/" target="_blank" rel="noopener">FPSql &amp; Database</a>
             <button type="button" class="icon-btn" id="topbar-refresh-btn" title="${esc(t('Làm mới dữ liệu', 'Refresh view'))}" aria-label="${esc(t('Làm mới', 'Refresh'))}">${ICON_REFRESH}</button>
             <button type="button" class="icon-btn mono" id="lang-toggle-btn" title="${esc(t('Switch to English', 'Chuyển sang Tiếng Việt'))}">${esc(langCompactLabel)}</button>
             <button type="button" class="icon-btn hide-mobile" id="theme-toggle-btn" title="${esc(themeLabel)}" aria-label="${esc(themeLabel)}">${isDark ? ICON_SUN : ICON_MOON}</button>
@@ -1318,15 +1324,8 @@ function renderLogin(errorMessage = '') {
     await withBusy(btn, async () => {
       try {
         const res = await api('POST', '/api/auth/login', { username, password, rememberMe });
-        state.token = res.token || '';
+        state.csrfToken = res.csrfToken || '';
         state.user = res.user || { username, panelPort: port };
-        if (state.token) {
-          if (rememberMe) {
-            localStorage.setItem(TOKEN_KEY, state.token);
-          } else {
-            sessionStorage.setItem(TOKEN_KEY, state.token);
-          }
-        }
         toast(t('Đăng nhập thành công.', 'Signed in successfully.'));
         renderShell();
       } catch (err) {
@@ -1350,6 +1349,7 @@ async function bootstrap() {
   try {
     const sess = await api('GET', '/api/auth/session');
     if (sess && sess.authenticated) {
+      state.csrfToken = sess.csrfToken || '';
       state.user = sess.user || { username: 'admin_ferrous', panelPort: state.boot.panelPort };
       renderShell();
       return;
@@ -1357,6 +1357,7 @@ async function bootstrap() {
   } catch (_) {
     // fall through to login screen
   }
+  state.csrfToken = '';
   renderLogin();
 }
 

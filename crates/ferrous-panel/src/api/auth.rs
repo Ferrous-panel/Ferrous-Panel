@@ -9,7 +9,7 @@ use actix_web::http::header;
 use actix_web::{web, HttpMessage, HttpRequest, HttpResponse};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginRequest {
     pub username: String,
@@ -18,10 +18,28 @@ pub struct LoginRequest {
     pub remember_me: bool,
 }
 
-#[derive(Debug, Deserialize)]
+impl std::fmt::Debug for LoginRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginRequest")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("remember_me", &self.remember_me)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogoutRequest {
     pub token: Option<String>,
+}
+
+impl std::fmt::Debug for LogoutRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogoutRequest")
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 #[derive(Serialize)]
@@ -39,6 +57,7 @@ struct UserProfileDto {
 struct LoginResponse {
     success: bool,
     token: String,
+    csrf_token: String,
     user: UserProfileDto,
     message: &'static str,
 }
@@ -47,6 +66,7 @@ struct LoginResponse {
 #[serde(rename_all = "camelCase")]
 struct SessionResponse {
     authenticated: bool,
+    csrf_token: String,
     user: UserProfileDto,
 }
 
@@ -126,10 +146,10 @@ pub async fn login(
     let user_sess = stored_user.clone();
     let ip_sess = ip.clone();
     let ua_sess = ua;
-    let (token, ttl_secs) = web::block(move || {
+    let (token, csrf_token, ttl_secs) = web::block(move || {
         let issued = st_sess
             .auth_store
-            .create_session(&user_sess, remember_me, &ip_sess, &ua_sess)?;
+            .create_session_with_csrf(&user_sess, remember_me, &ip_sess, &ua_sess)?;
         st_sess.auth_store.append_audit_log(
             Some(&user_sess),
             &ip_sess,
@@ -145,18 +165,19 @@ pub async fn login(
     .await
     .map_err(|_| PanelError::Internal("session creation worker failed".to_string()))??;
 
-    let is_https = request_is_https(&req);
+    let is_https = crate::auth::rate_limit::request_is_https(&req, &state.config);
     let cookie = Cookie::build(SESSION_COOKIE_NAME, token.expose().to_string())
         .path("/")
         .http_only(true)
         .same_site(SameSite::Strict)
-        .secure(state.config.secure_cookie && is_https)
+        .secure(state.config.secure_cookie || is_https)
         .max_age(CookieDuration::seconds(ttl_secs))
         .finish();
 
     Ok(HttpResponse::Ok().cookie(cookie).json(LoginResponse {
         success: true,
         token: token.expose().to_string(),
+        csrf_token: csrf_token.expose().to_string(),
         user: UserProfileDto {
             username: stored_user,
             panel_port: state.config.port,
@@ -172,20 +193,20 @@ pub async fn session(req: HttpRequest, state: web::Data<AppState>) -> Result<Htt
     state.telemetry.record_request();
     let _conn_guard = state.telemetry.connection_guard();
 
-    let username = req
+    let (username, csrf_token) = req
         .extensions()
         .get::<AuthenticatedUser>()
-        .map(|u| u.username.clone())
+        .map(|u| (u.username.clone(), u.csrf_token.clone()))
         .ok_or_else(|| PanelError::Unauthorized("session missing".to_string()))?;
 
     let mut resp = HttpResponse::Ok();
     if let Some(tok) = extract_token_from_http(&req) {
-        let is_https = request_is_https(&req);
+        let is_https = crate::auth::rate_limit::request_is_https(&req, &state.config);
         let cookie = Cookie::build(SESSION_COOKIE_NAME, tok)
             .path("/")
             .http_only(true)
             .same_site(SameSite::Strict)
-            .secure(state.config.secure_cookie && is_https)
+            .secure(state.config.secure_cookie || is_https)
             .max_age(CookieDuration::seconds(24 * 3600))
             .finish();
         resp.cookie(cookie);
@@ -193,6 +214,7 @@ pub async fn session(req: HttpRequest, state: web::Data<AppState>) -> Result<Htt
 
     Ok(resp.json(SessionResponse {
         authenticated: true,
+        csrf_token,
         user: UserProfileDto {
             username,
             panel_port: state.config.port,
@@ -244,12 +266,12 @@ pub async fn logout(
     .await
     .map_err(|_| PanelError::Internal("logout worker failed".to_string()))??;
 
-    let is_https = request_is_https(&req);
+    let is_https = crate::auth::rate_limit::request_is_https(&req, &state.config);
     let cleared = Cookie::build(SESSION_COOKIE_NAME, "")
         .path("/")
         .http_only(true)
         .same_site(SameSite::Strict)
-        .secure(state.config.secure_cookie && is_https)
+        .secure(state.config.secure_cookie || is_https)
         .max_age(CookieDuration::ZERO)
         .finish();
 
@@ -257,20 +279,6 @@ pub async fn logout(
         success: true,
         message: "Signed out safely.",
     }))
-}
-
-fn request_is_https(req: &HttpRequest) -> bool {
-    if req.connection_info().scheme().eq_ignore_ascii_case("https") {
-        return true;
-    }
-    if let Some(proto) = req.headers().get("X-Forwarded-Proto") {
-        if let Ok(s) = proto.to_str() {
-            if s.trim().eq_ignore_ascii_case("https") {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 fn extract_token_from_http(req: &HttpRequest) -> Option<String> {

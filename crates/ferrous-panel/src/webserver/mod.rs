@@ -523,7 +523,7 @@ pub struct SiteHotlinkProtection {
     pub block_empty_referer: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SiteDirectoryAuth {
     pub path: String,
@@ -534,6 +534,18 @@ pub struct SiteDirectoryAuth {
     pub password: Option<String>,
     #[serde(default = "default_site_true")]
     pub enabled: bool,
+}
+
+impl std::fmt::Debug for SiteDirectoryAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SiteDirectoryAuth")
+            .field("path", &self.path)
+            .field("label", &self.label)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("enabled", &self.enabled)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

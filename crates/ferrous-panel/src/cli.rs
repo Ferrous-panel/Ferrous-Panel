@@ -755,6 +755,11 @@ pub async fn issue_or_renew_panel_ssl(
     }
 
     std::fs::create_dir_all(&panel_ssl_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&panel_ssl_dir, std::fs::Permissions::from_mode(0o700));
+    }
     let sqlite_dom = crate::modules::ModuleStore::open(&config.db_path())
         .ok()
         .and_then(|s| {
@@ -846,7 +851,7 @@ pub async fn issue_or_renew_panel_ssl(
                         );
                         manager
                             .ssl
-                            .issue_self_signed(&valid_domain, &[], 3650)
+                            .issue_self_signed(&valid_domain, &[], 825)
                             .await
                             .map_err(|e| anyhow::anyhow!("{e}"))?;
                     }
@@ -855,7 +860,7 @@ pub async fn issue_or_renew_panel_ssl(
         } else {
             manager
                 .ssl
-                .issue_self_signed(&valid_domain, &[], 3650)
+                .issue_self_signed(&valid_domain, &[], 825)
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
@@ -881,33 +886,99 @@ pub async fn issue_or_renew_panel_ssl(
         } else {
             display_target.as_str()
         };
+        let mut san_entries: Vec<String> = Vec::new();
+        if let Ok(ip_addr) = cn.parse::<std::net::IpAddr>() {
+            san_entries.push(format!("IP:{ip_addr}"));
+        } else {
+            san_entries.push(format!("DNS:{cn}"));
+        }
+        if !san_entries.iter().any(|s| s == "IP:127.0.0.1") {
+            san_entries.push("IP:127.0.0.1".to_string());
+        }
+        if !san_entries.iter().any(|s| s == "DNS:localhost") {
+            san_entries.push("DNS:localhost".to_string());
+        }
+        let san_ext = format!("subjectAltName={}", san_entries.join(","));
         let subj = format!("/CN={cn}/O=FerrousPanel");
-        let cert_str = panel_cert_dst.display().to_string();
-        let key_str = panel_key_dst.display().to_string();
-        let out = cmd::run(
+        let tmp_cert = panel_ssl_dir.join(format!("fullchain.tmp.{}", std::process::id()));
+        let tmp_key = panel_ssl_dir.join(format!("privkey.tmp.{}", std::process::id()));
+        let tmp_cert_str = tmp_cert.display().to_string();
+        let tmp_key_str = tmp_key.display().to_string();
+
+        let ec_out = cmd::run(
             AllowedBinary::OpenSsl,
             &[
                 "req",
                 "-x509",
                 "-nodes",
                 "-newkey",
-                "rsa:2048",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
                 "-days",
-                "3650",
+                "825",
+                "-sha256",
                 "-subj",
                 &subj,
+                "-addext",
+                "basicConstraints=critical,CA:FALSE",
+                "-addext",
+                "keyUsage=critical,digitalSignature,keyEncipherment",
+                "-addext",
+                "extendedKeyUsage=serverAuth",
+                "-addext",
+                &san_ext,
                 "-keyout",
-                &key_str,
+                &tmp_key_str,
                 "-out",
-                &cert_str,
+                &tmp_cert_str,
             ],
             Duration::from_secs(30),
         )
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        .await;
+
+        let out = match ec_out {
+            Ok(o) if o.success => o,
+            _ => cmd::run(
+                AllowedBinary::OpenSsl,
+                &[
+                    "req",
+                    "-x509",
+                    "-nodes",
+                    "-newkey",
+                    "rsa:2048",
+                    "-days",
+                    "825",
+                    "-sha256",
+                    "-subj",
+                    &subj,
+                    "-addext",
+                    &san_ext,
+                    "-keyout",
+                    &tmp_key_str,
+                    "-out",
+                    &tmp_cert_str,
+                ],
+                Duration::from_secs(30),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
+        };
         if !out.success {
+            let _ = std::fs::remove_file(&tmp_cert);
+            let _ = std::fs::remove_file(&tmp_key);
             bail!("openssl req -x509 failed: {}", out.stderr);
         }
+        let cert_bytes = std::fs::read(&tmp_cert)
+            .with_context(|| format!("failed reading {}", tmp_cert.display()))?;
+        let key_bytes = std::fs::read(&tmp_key)
+            .with_context(|| format!("failed reading {}", tmp_key.display()))?;
+        let _ = std::fs::remove_file(&tmp_cert);
+        let _ = std::fs::remove_file(&tmp_key);
+        atomic_write_file(&panel_cert_dst, &cert_bytes, 0o644)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        atomic_write_file(&panel_key_dst, &key_bytes, 0o600)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         sync_custom_domain_to_sqlite(config, None, Some(true));
     }
 
@@ -1442,19 +1513,34 @@ pub async fn run_fp_command(
             let ip_str = parsed_ip.to_string();
             upsert_env_var(env_file, "FERROUS_BIND", &ip_str)?;
             ensure_clean_panel_systemd_unit(env_file).await?;
-            if !parsed_ip.is_loopback() && AllowedBinary::Ufw.is_available() {
-                let rule = format!("{}/tcp", config.port);
-                let _ = cmd::run(
-                    AllowedBinary::Ufw,
-                    &["allow", &rule, "comment", "FerrousPanel"],
-                    CLI_CMD_TIMEOUT,
-                )
-                .await;
+            let mut auto_ssl_enabled = false;
+            if !parsed_ip.is_loopback() {
+                if AllowedBinary::Ufw.is_available() {
+                    let rule = format!("{}/tcp", config.port);
+                    let _ = cmd::run(
+                        AllowedBinary::Ufw,
+                        &["allow", &rule, "comment", "FerrousPanel"],
+                        CLI_CMD_TIMEOUT,
+                    )
+                    .await;
+                }
+                if !is_panel_ssl_active(config, env_file) && AllowedBinary::OpenSsl.is_available() {
+                    match issue_or_renew_panel_ssl(config, env_file, None, true, false).await {
+                        Ok(_) => {
+                            auto_ssl_enabled = true;
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[WARNING] Could not auto-generate panel TLS certificate ({err}); run `sudo fp ssl` manually."
+                            );
+                        }
+                    }
+                }
             }
-            if AllowedBinary::Systemctl.is_available() {
+            if !auto_ssl_enabled && AllowedBinary::Systemctl.is_available() {
                 run_systemctl(&["restart", PANEL_SERVICE]).await?;
             }
-            let scheme = if is_panel_ssl_active(config, env_file) {
+            let scheme = if auto_ssl_enabled || is_panel_ssl_active(config, env_file) {
                 "https"
             } else {
                 "http"
@@ -1474,7 +1560,11 @@ pub async fn run_fp_command(
                     config.port, config.port, public_host
                 );
             } else {
-                if !config.secure_cookie && scheme == "http" {
+                if auto_ssl_enabled {
+                    println!(
+                        "Panel TLS : Auto-enabled native Rustls HTTPS (self-signed SAN cert + Secure cookies). Upgrade to Let's Encrypt anytime via `sudo fp ssl <panel-domain>`."
+                    );
+                } else if !config.secure_cookie && scheme == "http" {
                     eprintln!(
                         "[WARNING] Panel dang chay HTTP tren {ip_str}:{}. Chay `sudo fp ssl` (hoac `sudo fp 18`) de bat HTTPS/SSL tren cong {}.",
                         config.port, config.port
@@ -1655,58 +1745,94 @@ pub async fn run_fp_command(
             let repo = std::env::var("FERROUS_REPO")
                 .unwrap_or_else(|_| "Ferrous-panel/Ferrous-Panel".to_string());
 
-            // Refresh update.sh from upstream before executing so updater fixes take effect immediately.
+            let (safe_repo, safe_branch) =
+                crate::modules::extended::diagnostics::validate_update_repo_and_branch(
+                    &repo, &branch,
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+
             let local_script = src_dir.join("update.sh");
-            let temp_script = PathBuf::from(format!("/tmp/ferrous-update-{}.sh", std::process::id()));
-            let script_to_run = if !rollback && src_dir.join(".git").is_dir() && AllowedBinary::Git.is_available() {
+            if !rollback && src_dir.join(".git").is_dir() && AllowedBinary::Git.is_available() {
                 let src_str = src_dir.display().to_string();
-                let _ = cmd::run(
+                let origin_chk = cmd::run(
                     AllowedBinary::Git,
-                    &["-C", &src_str, "fetch", "--depth", "1", "--quiet", "origin", &branch],
+                    &["-C", &src_str, "config", "--get", "remote.origin.url"],
+                    Duration::from_secs(5),
+                )
+                .await;
+                let expected_prefix = format!("https://github.com/{safe_repo}");
+                let origin_ok = origin_chk
+                    .as_ref()
+                    .is_ok_and(|o| o.success && o.stdout.trim().starts_with(&expected_prefix));
+                if !origin_ok {
+                    bail!(
+                        "refusing to update: {} remote.origin.url does not match allowlisted repository {safe_repo}",
+                        src_dir.display()
+                    );
+                }
+
+                // Refresh update.sh via authenticated fast-forward git pull inside root-owned src_dir
+                // rather than downloading unverified scripts from raw.githubusercontent.com into /tmp.
+                let fetch_out = cmd::run(
+                    AllowedBinary::Git,
+                    &[
+                        "-C",
+                        &src_str,
+                        "-c",
+                        "protocol.file.allow=never",
+                        "fetch",
+                        "--depth",
+                        "1",
+                        "--quiet",
+                        "origin",
+                        &safe_branch,
+                    ],
                     Duration::from_secs(30),
                 )
                 .await;
-                let refspec = format!("origin/{branch}:update.sh");
-                match cmd::run_to_file(
-                    AllowedBinary::Git,
-                    &["-C", &src_str, "show", &refspec],
-                    &temp_script,
-                    Duration::from_secs(15),
-                )
-                .await
-                {
-                    Ok(out)
-                        if out.success
-                            && std::fs::read_to_string(&temp_script)
-                                .map(|s| s.starts_with("#!/") && s.ends_with('\n'))
-                                .unwrap_or(false) =>
-                    {
-                        temp_script.clone()
-                    }
-                    _ => {
-                        let _ = std::fs::remove_file(&temp_script);
-                        local_script.clone()
+                if let Ok(out) = fetch_out {
+                    if out.success {
+                        let refspec = format!("origin/{safe_branch}");
+                        let _ = cmd::run(
+                            AllowedBinary::Git,
+                            &[
+                                "-C",
+                                &src_str,
+                                "checkout",
+                                "--quiet",
+                                &refspec,
+                                "--",
+                                "update.sh",
+                            ],
+                            Duration::from_secs(15),
+                        )
+                        .await;
                     }
                 }
-            } else if local_script.is_file() {
-                local_script.clone()
-            } else if AllowedBinary::Curl.is_available() {
-                let url = format!("https://raw.githubusercontent.com/{repo}/{branch}/update.sh");
-                let dst_str = temp_script.display().to_string();
-                let dl = cmd::run(
-                    AllowedBinary::Curl,
-                    &["-fsSL", "--connect-timeout", "10", "-o", &dst_str, &url],
-                    Duration::from_secs(30),
+            }
+
+            let script_meta = std::fs::symlink_metadata(&local_script).with_context(|| {
+                format!(
+                    "verified local update.sh missing at {} (install/clone as root first)",
+                    local_script.display()
                 )
-                .await
-                .map_err(|e| anyhow::anyhow!("failed to download update.sh: {e}"))?;
-                if !dl.success {
-                    bail!("failed to fetch update.sh from {url}: {}", dl.stderr.trim());
+            })?;
+            if !script_meta.file_type().is_file() {
+                bail!("update.sh at {} is not a regular file", local_script.display());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let mode = script_meta.permissions().mode();
+                let uid = script_meta.uid();
+                if uid != 0 || (mode & 0o022) != 0 {
+                    bail!(
+                        "refusing to execute {}: must be owned by root (uid=0, got {uid}) and not group/world-writable (mode {:o})",
+                        local_script.display(),
+                        mode & 0o777
+                    );
                 }
-                temp_script.clone()
-            } else {
-                bail!("update.sh not found at {} and curl is unavailable", local_script.display());
-            };
+            }
 
             let mut args: Vec<String> = Vec::new();
             if check {
@@ -1725,17 +1851,26 @@ pub async fn run_fp_command(
                 args.push("--rollback".to_string());
             }
 
-            let status = tokio::process::Command::new("/usr/bin/env")
-                .arg("bash")
-                .arg(&script_to_run)
+            let mut exec_cmd = tokio::process::Command::new("/bin/bash");
+            exec_cmd
+                .arg(&local_script)
                 .args(&args)
+                .env_clear()
+                .env(
+                    "PATH",
+                    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/cargo/bin:/root/.cargo/bin",
+                )
+                .env("LANG", "C.UTF-8")
+                .env("LC_ALL", "C.UTF-8")
+                .env("HOME", "/root")
+                .env("FERROUS_SRC_DIR", &src_dir)
+                .env("FERROUS_REPO", safe_repo)
+                .env("FERROUS_BRANCH", &safe_branch);
+
+            let status = exec_cmd
                 .status()
                 .await
-                .with_context(|| format!("failed to execute {}", script_to_run.display()))?;
-
-            if temp_script.exists() {
-                let _ = std::fs::remove_file(&temp_script);
-            }
+                .with_context(|| format!("failed to execute {}", local_script.display()))?;
 
             if !status.success() {
                 bail!(

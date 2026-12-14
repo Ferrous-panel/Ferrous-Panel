@@ -7,7 +7,7 @@ use crate::modules::{CronRunMeta, ModuleStore};
 use crate::system::cmd::AllowedBinary;
 use crate::system::paths::SafePath;
 use crate::system::validate::{CronSchedule, Domain, SafeLinuxUser, SqlIdentifier};
-use crate::webserver::{atomic_write_file, CommandExecutor};
+use crate::webserver::CommandExecutor;
 use chrono::Utc;
 use sha2::{Digest, Sha256};
 use std::io::Read as _;
@@ -20,7 +20,7 @@ const BACKUP_TIMEOUT: Duration = Duration::from_secs(120);
 const CRON_META_PREFIX: &str = "# ferrous-cron:";
 const CRON_DISABLED_PREFIX: &str = "#DISABLED# ";
 
-/// Parses and validates a shell-free cron command string into `(AllowedBinary, Vec<String>)`.
+/// Parses and validates a shell-free cron command string into `(AllowedBinary, Vec<String>, canonical_cmd)`.
 pub fn parse_allowlisted_cron_command(
     raw: &str,
 ) -> Result<(AllowedBinary, Vec<String>, String), PanelError> {
@@ -30,21 +30,25 @@ pub fn parse_allowlisted_cron_command(
             "cron command must be 1..=512 characters".to_string(),
         ));
     }
-    if trimmed.contains('\0')
-        || trimmed.contains('\n')
-        || trimmed.contains('\r')
+    if trimmed.chars().any(char::is_control)
+        || trimmed.contains('%')
         || trimmed.contains(';')
-        || trimmed.contains("&&")
-        || trimmed.contains("||")
+        || trimmed.contains('&')
         || trimmed.contains('|')
         || trimmed.contains('`')
-        || trimmed.contains("$(")
+        || trimmed.contains('$')
         || trimmed.contains('>')
         || trimmed.contains('<')
+        || trimmed.contains('(')
+        || trimmed.contains(')')
+        || trimmed.contains('{')
+        || trimmed.contains('}')
+        || trimmed.contains('\\')
+        || trimmed.contains('\'')
+        || trimmed.contains('"')
     {
         return Err(PanelError::Forbidden(
-            "cron command contains forbidden shell/control metacharacters (sh -c is forbidden)"
-                .to_string(),
+            "cron command contains forbidden shell/cron metacharacters ('%', shell operators, or control chars)".to_string(),
         ));
     }
 
@@ -58,8 +62,17 @@ pub fn parse_allowlisted_cron_command(
         ))
     })?;
 
-    let args = tokens[1..].to_vec();
-    Ok((bin, args, trimmed.to_string()))
+    let args = tokens.get(1..).unwrap_or(&[]).to_vec();
+    let resolved_str = bin
+        .resolve_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| bin.label().to_string());
+    let canonical = if args.is_empty() {
+        resolved_str
+    } else {
+        format!("{resolved_str} {}", args.join(" "))
+    };
+    Ok((bin, args, canonical))
 }
 
 #[derive(Debug, Clone)]
@@ -210,17 +223,156 @@ async fn read_crontab_raw(
     Ok(out.stdout)
 }
 
+pub fn validate_dns_record_fields(rtype: &str, host: &str, value: &str) -> Result<(), PanelError> {
+    if host.is_empty() || host.len() > 253 || value.is_empty() || value.len() > 2048 {
+        return Err(PanelError::Validation(
+            "DNS record host or value exceeds allowed length bounds".to_string(),
+        ));
+    }
+    if host.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '$' | ';' | '(' | ')' | '{' | '}' | '"' | '\'' | '\\')
+    }) {
+        return Err(PanelError::Validation(
+            "DNS host contains forbidden zone-file metacharacters".to_string(),
+        ));
+    }
+    let valid_host = host == "@"
+        || host == "*"
+        || {
+            let trimmed_dot = host.strip_suffix('.').unwrap_or(host);
+            let check = trimmed_dot.strip_prefix("*.").unwrap_or(trimmed_dot);
+            !check.is_empty()
+                && !check.contains("..")
+                && !check.starts_with('.')
+                && check.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                })
+        };
+    if !valid_host {
+        return Err(PanelError::Validation(format!(
+            "Invalid DNS host label: {host}"
+        )));
+    }
+
+    if value.chars().any(char::is_control) {
+        return Err(PanelError::Validation(
+            "DNS record value cannot contain control characters".to_string(),
+        ));
+    }
+
+    match rtype {
+        "A" => {
+            value.parse::<std::net::Ipv4Addr>().map_err(|_| {
+                PanelError::Validation("DNS A record value must be a valid IPv4 address".to_string())
+            })?;
+        }
+        "AAAA" => {
+            value.parse::<std::net::Ipv6Addr>().map_err(|_| {
+                PanelError::Validation("DNS AAAA record value must be a valid IPv6 address".to_string())
+            })?;
+        }
+        "CNAME" | "MX" => {
+            if value.chars().any(|c| {
+                c.is_whitespace() || matches!(c, '$' | ';' | '(' | ')' | '{' | '}' | '"' | '\'' | '\\')
+            }) {
+                return Err(PanelError::Validation(format!(
+                    "DNS {rtype} target contains forbidden characters"
+                )));
+            }
+            let target = value.strip_suffix('.').unwrap_or(value);
+            Domain::parse(target)?;
+        }
+        "TXT" => {
+            let inner = value
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(value);
+            if inner.is_empty() {
+                return Err(PanelError::Validation(
+                    "DNS TXT record value cannot be empty".to_string(),
+                ));
+            }
+            if inner.ends_with('\\') {
+                return Err(PanelError::Validation(
+                    "DNS TXT record cannot end with a dangling escape backslash".to_string(),
+                ));
+            }
+        }
+        "CAA" => {
+            if value.chars().any(|c| matches!(c, '$' | ';' | '(' | ')' | '{' | '}' | '\'' | '\\')) {
+                return Err(PanelError::Validation(
+                    "DNS CAA record contains forbidden zone-file metacharacters".to_string(),
+                ));
+            }
+            let parts: Vec<&str> = value.split_whitespace().collect();
+            if parts.len() != 3 {
+                return Err(PanelError::Validation(
+                    "DNS CAA record must have '<flags> <tag> \"<value>\"' format".to_string(),
+                ));
+            }
+            let _flags: u8 = parts
+                .first()
+                .and_then(|s| s.parse::<u8>().ok())
+                .ok_or_else(|| PanelError::Validation("Invalid CAA flags".to_string()))?;
+            let tag = *parts.get(1).unwrap_or(&"");
+            if !matches!(tag, "issue" | "issuewild" | "iodef") {
+                return Err(PanelError::Validation(
+                    "CAA tag must be issue, issuewild, or iodef".to_string(),
+                ));
+            }
+        }
+        other => {
+            return Err(PanelError::Validation(format!(
+                "Unsupported DNS record type: {other}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn write_crontab_raw(
     executor: &dyn CommandExecutor,
     user: &SafeLinuxUser,
     content: &str,
 ) -> Result<(), PanelError> {
+    use rand::RngCore;
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut rand_bytes = [0u8; 16];
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut rand_bytes)
+        .map_err(|e| PanelError::Internal(format!("Failed to generate crontab temp token: {e}")))?;
+    let mut rand_hex = String::with_capacity(32);
+    for b in rand_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(rand_hex, "{b:02x}");
+    }
     let tmp_path = std::env::temp_dir().join(format!(
         "ferrous-crontab-{}-{}.cron",
         user.as_str(),
-        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        rand_hex
     ));
-    atomic_write_file(&tmp_path, content.as_bytes(), 0o600)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)
+        .map_err(|e| PanelError::Internal(format!("Failed to create secure crontab file: {e}")))?;
+    if let Err(e) = file.write_all(content.as_bytes()).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(PanelError::Internal(format!("Failed to write crontab temp file: {e}")));
+    }
+    drop(file);
     let tmp_str = tmp_path.display().to_string();
     let out = executor
         .run(
@@ -858,11 +1010,16 @@ async fn write_dns_zone_files(
              @ IN NS ns1.{domain}.\n"
         );
         for r in list {
+            validate_dns_record_fields(&r.record_type, &r.host, &r.value)?;
             let prio = r.priority.map(|p| format!("{p} ")).unwrap_or_default();
-            let rendered_val = if r.record_type == "TXT"
-                && !(r.value.starts_with('"') && r.value.ends_with('"'))
-            {
-                format!("\"{}\"", r.value.replace('"', "\\\""))
+            let rendered_val = if r.record_type == "TXT" {
+                let inner = r
+                    .value
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(r.value.as_str());
+                let escaped = inner.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{escaped}\"")
             } else {
                 r.value.clone()
             };
@@ -941,11 +1098,7 @@ pub async fn add_dns_record(
             "DNS host and value cannot be empty".to_string(),
         ));
     }
-    if clean_host.contains('\n') || clean_val.contains('\n') {
-        return Err(PanelError::Validation(
-            "DNS record fields cannot contain newlines".to_string(),
-        ));
-    }
+    validate_dns_record_fields(&rtype, clean_host, clean_val)?;
     let bounded_ttl = ttl.clamp(60, 604_800);
     let mut records = list_dns_records(store)?;
     let id = format!("dns-{:x}-{}", Utc::now().timestamp_millis(), records.len() + 1);

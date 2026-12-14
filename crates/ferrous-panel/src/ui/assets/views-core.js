@@ -346,7 +346,6 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
   const tplList = Array.isArray(templates) ? templates : [];
   let searchTerm = '';
   let activeTab = 'sites';
-  const ssoTok = state.token ? encodeURIComponent(state.token) : '';
 
   function resolveAppDbTool(appItem) {
     if (!appItem.linkedDbName) return null;
@@ -357,23 +356,19 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
     if (eng.includes('postgre')) {
       return {
         label: 'pgAdmin',
-        href: `/pgadmin/${ssoTok ? `?fp_sso=${ssoTok}` : ''}`,
+        href: '/pgadmin/',
       };
     }
     if (eng.includes('sqlite')) {
-      const dbId = matched?.id ? `db=${encodeURIComponent(matched.id)}` : '';
-      const q = [dbId, ssoTok ? `fp_sso=${ssoTok}` : ''].filter(Boolean).join('&');
+      const dbId = matched?.id ? `?db=${encodeURIComponent(matched.id)}` : '';
       return {
         label: 'FPSql',
-        href: `/FPDatabase/${q ? `?${q}` : ''}`,
+        href: `/FPDatabase/${dbId}`,
       };
     }
-    const q = [`db=${encodeURIComponent(appItem.linkedDbName)}`, ssoTok ? `fp_sso=${ssoTok}` : '']
-      .filter(Boolean)
-      .join('&');
     return {
       label: 'Myphpadmin',
-      href: `/phpmyadmin/?${q}`,
+      href: `/phpmyadmin/?db=${encodeURIComponent(appItem.linkedDbName)}`,
     };
   }
 
@@ -1955,7 +1950,6 @@ export async function renderFiles(container, renderSeq = state.renderSeq) {
 
   async function fetchAuthBlob(urlPath) {
     const headers = { 'X-Requested-With': 'FerrousPanel-UI' };
-    if (state.token) headers['Authorization'] = `Bearer ${state.token}`;
     const resp = await fetch(urlPath, { method: 'GET', credentials: 'same-origin', headers });
     if (!resp.ok) {
       let msg = `HTTP ${resp.status}`;
@@ -3071,20 +3065,13 @@ export async function renderDatabases(container, renderSeq = state.renderSeq) {
   function draw() {
     if (!isActiveRender(renderSeq, 'databases')) return;
     const selectedDbObj = (Array.isArray(dbs) ? dbs : []).find((d) => d.id === studioDbId) || null;
-    const ssoQuery = state.token ? `fp_sso=${encodeURIComponent(state.token)}` : '';
-    const panelDbBase = studioDbId
+    const panelDbUrl = studioDbId
       ? `/FPDatabase/?db=${encodeURIComponent(studioDbId)}`
       : '/FPDatabase/';
-    const panelDbUrl = ssoQuery
-      ? `${panelDbBase}${panelDbBase.includes('?') ? '&' : '?'}${ssoQuery}`
-      : panelDbBase;
-    const officialPmaBase = selectedDbObj?.name && !String(selectedDbObj?.engine || '').toLowerCase().includes('postgre')
+    const officialPmaUrl = selectedDbObj?.name && !String(selectedDbObj?.engine || '').toLowerCase().includes('postgre')
       ? `/phpmyadmin/index.php?route=/database/structure&db=${encodeURIComponent(selectedDbObj.name)}`
       : '/phpmyadmin/';
-    const officialPmaUrl = ssoQuery
-      ? `${officialPmaBase}${officialPmaBase.includes('?') ? '&' : '?'}${ssoQuery}`
-      : officialPmaBase;
-    const officialPgaUrl = ssoQuery ? `/pgadmin/?${ssoQuery}` : '/pgadmin/';
+    const officialPgaUrl = '/pgadmin/';
 
     const officialRunning = Boolean(officialPma?.running);
     const officialInstalled = Boolean(officialPma?.installed);

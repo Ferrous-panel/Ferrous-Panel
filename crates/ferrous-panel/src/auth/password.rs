@@ -12,6 +12,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -20,8 +21,8 @@ const INITIAL_PASSWORD_LEN: usize = 24;
 const PASSWORD_ALPHABET: &[u8; 64] =
     b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#%^&*";
 
-/// Wrapper that prevents secrets from ever appearing in Debug logs.
-#[derive(Clone, PartialEq, Eq)]
+/// Wrapper that prevents secrets from ever appearing in Debug logs and wipes memory on drop.
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct RedactedSecret(String);
 
 impl RedactedSecret {

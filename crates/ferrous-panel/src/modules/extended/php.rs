@@ -795,6 +795,13 @@ pub async fn update_php_settings(
         inst.disable_functions = v;
     }
 
+    if let Some(ref raw_ini) = patch.raw_php_ini {
+        validate_safe_php_ini_raw(raw_ini)?;
+    }
+    if let Some(ref raw_pool) = patch.raw_fpm_pool_conf {
+        validate_safe_fpm_pool_raw(raw_pool)?;
+    }
+
     inst.raw_php_ini = patch.raw_php_ini.unwrap_or_else(|| render_php_ini(inst));
     inst.raw_fpm_pool_conf = patch
         .raw_fpm_pool_conf
@@ -1178,4 +1185,83 @@ pub async fn switch_site_php_version(
     let enriched = crate::modules::apps::enrich_app(app, config, webserver).await;
     let php_versions = list_php_versions(store, config, webserver.executor().as_ref()).await?;
     Ok((enriched, php_versions))
+}
+
+fn validate_safe_php_ini_raw(raw: &str) -> Result<(), PanelError> {
+    if raw.contains('\0') {
+        return Err(PanelError::Forbidden(
+            "NUL byte in php.ini is forbidden".to_string(),
+        ));
+    }
+    if raw.len() > 256 * 1024 {
+        return Err(PanelError::Validation(
+            "php.ini exceeds maximum 256 KiB limit".to_string(),
+        ));
+    }
+    for (idx, line) in raw.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') || trimmed.starts_with('[') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let key = lower.split('=').next().unwrap_or("").trim();
+        if matches!(
+            key,
+            "auto_prepend_file"
+                | "auto_append_file"
+                | "extension_dir"
+                | "zend_extension"
+                | "ffi.enable"
+                | "sendmail_path"
+                | "mail.force_extra_parameters"
+                | "open_basedir"
+        ) {
+            return Err(PanelError::Validation(format!(
+                "line {line_no}: unsafe php.ini directive '{key}' is forbidden"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_safe_fpm_pool_raw(raw: &str) -> Result<(), PanelError> {
+    if raw.contains('\0') {
+        return Err(PanelError::Forbidden(
+            "NUL byte in PHP-FPM pool config is forbidden".to_string(),
+        ));
+    }
+    if raw.len() > 256 * 1024 {
+        return Err(PanelError::Validation(
+            "PHP-FPM pool config exceeds maximum 256 KiB limit".to_string(),
+        ));
+    }
+    for (idx, line) in raw.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') || trimmed.starts_with('[') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some((k_raw, v_raw)) = lower.split_once('=') {
+            let key = k_raw.trim();
+            let val = v_raw.trim().trim_matches(['"', '\'']);
+            if matches!(key, "user" | "group" | "listen.owner" | "listen.group") && val == "root" {
+                return Err(PanelError::Validation(format!(
+                    "line {line_no}: PHP-FPM pool '{key} = root' is forbidden"
+                )));
+            }
+            if key.starts_with("env[ld_preload]")
+                || key.contains("auto_prepend_file")
+                || key.contains("auto_append_file")
+                || key.contains("extension_dir")
+                || key.contains("ffi.enable")
+            {
+                return Err(PanelError::Validation(format!(
+                    "line {line_no}: unsafe PHP-FPM pool directive '{key}' is forbidden"
+                )));
+            }
+        }
+    }
+    Ok(())
 }

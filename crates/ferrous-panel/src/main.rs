@@ -14,6 +14,7 @@ use ferrous_panel::state::AppState;
 use ferrous_panel::system::validate::{is_reserved_website_port, DEFAULT_PANEL_PORT};
 use ferrous_panel::webserver::WebServerManager;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
 fn init_tracing() {
@@ -29,12 +30,26 @@ fn load_panel_rustls_config(
     cert_path: &Path,
     key_path: &Path,
 ) -> anyhow::Result<rustls::ServerConfig> {
+    use rustls::pki_types::pem::PemObject as _;
+    use std::io::Read as _;
+
+    const MAX_PEM_BYTES: u64 = 512 * 1024;
+
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cert_file = std::fs::File::open(cert_path)
         .with_context(|| format!("failed to open panel SSL certificate {}", cert_path.display()))?;
-    let mut cert_reader = std::io::BufReader::new(cert_file);
+    let mut cert_bytes = Vec::new();
+    cert_file
+        .take(MAX_PEM_BYTES + 1)
+        .read_to_end(&mut cert_bytes)
+        .with_context(|| format!("failed to read panel SSL certificate {}", cert_path.display()))?;
+    anyhow::ensure!(
+        cert_bytes.len() as u64 <= MAX_PEM_BYTES,
+        "panel SSL certificate {} exceeds 512 KiB limit",
+        cert_path.display()
+    );
     let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut cert_reader)
+        rustls::pki_types::CertificateDer::pem_slice_iter(&cert_bytes)
             .collect::<Result<Vec<_>, _>>()
             .with_context(|| format!("failed to parse PEM certs from {}", cert_path.display()))?;
     if certs.is_empty() {
@@ -43,10 +58,18 @@ fn load_panel_rustls_config(
 
     let key_file = std::fs::File::open(key_path)
         .with_context(|| format!("failed to open panel SSL private key {}", key_path.display()))?;
-    let mut key_reader = std::io::BufReader::new(key_file);
-    let private_key = rustls_pemfile::private_key(&mut key_reader)
-        .with_context(|| format!("failed to parse PEM private key from {}", key_path.display()))?
-        .ok_or_else(|| anyhow::anyhow!("no private key found in {}", key_path.display()))?;
+    let mut key_bytes = Vec::new();
+    key_file
+        .take(MAX_PEM_BYTES + 1)
+        .read_to_end(&mut key_bytes)
+        .with_context(|| format!("failed to read panel SSL private key {}", key_path.display()))?;
+    anyhow::ensure!(
+        key_bytes.len() as u64 <= MAX_PEM_BYTES,
+        "panel SSL private key {} exceeds 512 KiB limit",
+        key_path.display()
+    );
+    let private_key = rustls::pki_types::PrivateKeyDer::from_pem_slice(&key_bytes)
+        .with_context(|| format!("failed to parse PEM private key from {}", key_path.display()))?;
 
     let mut tls_cfg = rustls::ServerConfig::builder()
         .with_no_client_auth()
@@ -65,7 +88,23 @@ async fn run_server(mut config: Config) -> anyhow::Result<()> {
         );
         config.port = DEFAULT_PANEL_PORT;
     }
+    match (&config.ssl_cert, &config.ssl_key) {
+        (Some(_), None) | (None, Some(_)) => {
+            anyhow::bail!("both ssl_cert and ssl_key must be configured together; refusing to start unencrypted HTTP");
+        }
+        (Some(cert), Some(key)) => {
+            if !cert.is_file() || !key.is_file() {
+                anyhow::bail!(
+                    "explicitly configured TLS files missing (cert={}, key={}); refusing insecure HTTP fallback",
+                    cert.display(),
+                    key.display()
+                );
+            }
+        }
+        (None, None) => {}
+    }
     let panel_ssl_paths = config.resolved_panel_ssl_paths();
+    let is_production = config.is_production();
     let bind_addr = config.bind.clone();
     let bind_port = config.port;
     let pma_port = config.pma_port;
@@ -210,6 +249,12 @@ async fn run_server(mut config: Config) -> anyhow::Result<()> {
             .wrap(from_fn(security_headers_middleware))
             .configure(move |cfg| configure_app(cfg, app_state))
     })
+    .client_request_timeout(Duration::from_secs(15))
+    .client_disconnect_timeout(Duration::from_secs(5))
+    .keep_alive(Duration::from_secs(60))
+    .max_connections(4096)
+    .max_connection_rate(256)
+    .backlog(512)
     .shutdown_timeout(5);
 
     let mut server = match panel_ssl_paths {
@@ -228,19 +273,27 @@ async fn run_server(mut config: Config) -> anyhow::Result<()> {
                     })?
             }
             Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    cert = %cert_path.display(),
-                    "panel TLS certificate could not be loaded; falling back to HTTP on {bind_addr}:{bind_port}"
-                );
-                base_server
-                    .listen(main_listener)
-                    .with_context(|| format!("failed to attach listener on {bind_addr}:{bind_port}"))?
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to load panel TLS certificate {} / key {}; refusing insecure HTTP fallback on {bind_addr}:{bind_port}",
+                        cert_path.display(),
+                        key_path.display()
+                    )
+                });
             }
         },
-        None => base_server
-            .listen(main_listener)
-            .with_context(|| format!("failed to attach listener on {bind_addr}:{bind_port}"))?,
+        None => {
+            if is_production && bind_addr != "127.0.0.1" && bind_addr != "::1" {
+                tracing::warn!(
+                    bind = %bind_addr,
+                    port = bind_port,
+                    "panel is listening on a public interface without native TLS certificates; run `sudo fp ssl` to enable native Rustls HTTPS or place behind a trusted HTTPS reverse proxy"
+                );
+            }
+            base_server
+                .listen(main_listener)
+                .with_context(|| format!("failed to attach listener on {bind_addr}:{bind_port}"))?
+        }
     };
 
     if let Some(listener) = pma_listener {

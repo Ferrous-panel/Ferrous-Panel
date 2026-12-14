@@ -82,7 +82,7 @@ export async function renderSecurity(container) {
                       <td>${esc(r.comment || r.source || '—')}</td>
                       <td class="right">
                         <div class="row" style="justify-content:flex-end">
-                          <button type="button" class="btn btn-sm" data-ufw-toggle="${esc(r.id)}" data-port="${esc(r.port)}" ${ufwDis}>${r.enabled ? 'Tắt' : 'Bật'}</button>
+                          <span class="badge st-ok" title="UFW thực tế chỉ hỗ trợ thêm hoặc xóa luật">Đang áp dụng</span>
                           <button type="button" class="btn btn-sm btn-danger" data-ufw-del="${esc(r.id)}" data-port="${esc(r.port)}" ${ufwDis}>Xóa</button>
                         </div>
                       </td>
@@ -136,14 +136,14 @@ export async function renderSecurity(container) {
 
     <section class="surface">
       <div class="surface-head">
-        <h2 class="surface-title">L7 WAF Rules (${waf.length})</h2>
+        <h2 class="surface-title">L7 WAF Rules (${waf.length}) · <span class="st-warn">Chưa triển khai</span></h2>
         <span class="meta-line">${esc(shield.xdpStatus || '')}</span>
       </div>
       <div class="row">
         ${waf.length ? waf.map((w) => `
-          <button type="button" class="btn btn-sm" data-waf-toggle="${esc(w.id)}" title="${esc(w.description || '')}">
-            <span class="mono">${esc(w.code || '')}</span> ${esc(w.category || w.name)}: <strong class="${w.enabled ? 'st-ok' : 'st-muted'}">${w.enabled ? 'Bật' : 'Tắt'}</strong>
-          </button>`).join('') : '<span class="st-muted">Chưa cấu hình luật WAF.</span>'}
+          <button type="button" class="btn btn-sm" disabled title="${esc(w.description || 'Chưa triển khai ở backend (HTTP 501)')}">
+            <span class="mono">${esc(w.code || '')}</span> ${esc(w.category || w.name)}: <strong class="st-muted">Chưa triển khai</strong>
+          </button>`).join('') : '<span class="st-muted">Chưa triển khai engine L7 WAF.</span>'}
       </div>
     </section>
 

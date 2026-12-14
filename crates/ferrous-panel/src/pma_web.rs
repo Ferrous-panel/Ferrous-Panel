@@ -317,17 +317,21 @@ const FERROUS_ADMIN_HTML: &str = r##"<!DOCTYPE html>
       let browseOffset = 0;
       let lastQueryResult = null;
       let lastExportSql = '';
-      const ssoParamToken = urlParams.get('fp_sso') || '';
-      if (ssoParamToken) {
-        sessionStorage.setItem('fp_pma_token', ssoParamToken);
-        sessionStorage.setItem('fp_session_token', ssoParamToken);
+      let csrfToken = '';
+      if (urlParams.has('fp_sso')) {
+        try {
+          urlParams.delete('fp_sso');
+          const cleanQs = urlParams.toString();
+          window.history.replaceState({}, '', window.location.pathname + (cleanQs ? '?' + cleanQs : ''));
+        } catch (_) {}
       }
-      let authToken = ssoParamToken
-        || sessionStorage.getItem('fp_session_token')
-        || localStorage.getItem('fp_session_token')
-        || sessionStorage.getItem('fp_pma_token')
-        || localStorage.getItem('fp_token')
-        || '';
+      try {
+        localStorage.removeItem('fp_session_token');
+        localStorage.removeItem('fp_token');
+        localStorage.removeItem('fp_admin_token');
+        sessionStorage.removeItem('fp_pma_token');
+        sessionStorage.removeItem('fp_session_token');
+      } catch (_) {}
 
       function esc(v) {
         return String(v === null || v === undefined ? '' : v)
@@ -409,16 +413,16 @@ const FERROUS_ADMIN_HTML: &str = r##"<!DOCTYPE html>
 
       async function api(endpoint, options) {
         const opts = Object.assign({ credentials: 'same-origin', headers: {} }, options || {});
-        if (authToken) {
-          opts.headers['Authorization'] = 'Bearer ' + authToken;
+        const method = String(opts.method || 'GET').toUpperCase();
+        if (csrfToken && method !== 'GET' && method !== 'HEAD') {
+          opts.headers['X-CSRF-Token'] = csrfToken;
         }
         const res = await fetch(apiBase + endpoint, opts);
         const text = await res.text();
         let data = null;
         try { data = text ? JSON.parse(text) : null; } catch (_) { data = text; }
         if (res.status === 401) {
-          authToken = '';
-          sessionStorage.removeItem('fp_pma_token');
+          csrfToken = '';
           showLogin();
           throw new Error((data && data.error) || 'Phiên đăng nhập đã hết hạn');
         }
@@ -1097,6 +1101,7 @@ const FERROUS_ADMIN_HTML: &str = r##"<!DOCTYPE html>
       async function loadAll() {
         const sess = await api('/auth/session');
         if (!sess || !sess.authenticated) { showLogin(); return; }
+        if (sess.csrfToken) csrfToken = sess.csrfToken;
         const uname = (sess.user && sess.user.username) || sess.username || 'admin';
         showApp(uname);
         databases = await api('/databases');
@@ -1129,9 +1134,8 @@ const FERROUS_ADMIN_HTML: &str = r##"<!DOCTYPE html>
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ username, password })
           });
-          if (res && res.token) {
-            authToken = res.token;
-            sessionStorage.setItem('fp_pma_token', authToken);
+          if (res && res.csrfToken) {
+            csrfToken = res.csrfToken;
           }
           await loadAll();
         } catch (err) {
@@ -1167,8 +1171,7 @@ const FERROUS_ADMIN_HTML: &str = r##"<!DOCTYPE html>
       document.getElementById('btnRefresh').addEventListener('click', () => loadAll().catch((e) => showBanner(e.message, true)));
       document.getElementById('btnLogout').addEventListener('click', async () => {
         try { await api('/auth/logout', { method: 'POST' }); } catch (_) {}
-        authToken = '';
-        sessionStorage.removeItem('fp_pma_token');
+        csrfToken = '';
         showLogin();
       });
       document.getElementById('btnShowCreateDb').addEventListener('click', () => {
@@ -1296,16 +1299,70 @@ pub async fn get_official_phpmyadmin_status() -> OfficialPhpMyAdminStatus {
     }
 }
 
-fn generate_blowfish_secret() -> String {
-    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#%^*()-_=+";
+fn generate_blowfish_secret() -> Result<String, PanelError> {
+    const ALPHABET: &[u8; 64] =
+        b"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ0123456789-_!@#";
     let mut bytes = [0u8; 32];
-    if OsRng.try_fill_bytes(&mut bytes).is_err() {
-        return "FerrousPanelOfficialPmaSecretKey".to_string();
+    OsRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|_| PanelError::Internal("OS entropy source unavailable".to_string()))?;
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        let idx = usize::from(b & 0x3f);
+        if let Some(&ch) = ALPHABET.get(idx) {
+            out.push(char::from(ch));
+        }
     }
-    bytes
-        .iter()
-        .map(|&b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
-        .collect()
+    Ok(out)
+}
+
+async fn ensure_dedicated_service_user(executor: &dyn CommandExecutor, username: &str) -> String {
+    if !username
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return "www-data".to_string();
+    }
+    if executor.is_binary_available(AllowedBinary::Id) {
+        if let Ok(out) = executor
+            .run(AllowedBinary::Id, &["-u", username], Duration::from_secs(5))
+            .await
+        {
+            if out.success && out.stdout.trim().parse::<u32>().is_ok() {
+                return username.to_string();
+            }
+        }
+    }
+    if executor.is_binary_available(AllowedBinary::Useradd) {
+        let _ = executor
+            .run(
+                AllowedBinary::Useradd,
+                &[
+                    "--system",
+                    "--no-create-home",
+                    "--home-dir",
+                    "/nonexistent",
+                    "--shell",
+                    "/usr/sbin/nologin",
+                    "--user-group",
+                    "--",
+                    username,
+                ],
+                Duration::from_secs(8),
+            )
+            .await;
+        if executor.is_binary_available(AllowedBinary::Id) {
+            if let Ok(out) = executor
+                .run(AllowedBinary::Id, &["-u", username], Duration::from_secs(5))
+                .await
+            {
+                if out.success && out.stdout.trim().parse::<u32>().is_ok() {
+                    return username.to_string();
+                }
+            }
+        }
+    }
+    "www-data".to_string()
 }
 
 fn render_official_pma_config_inc(secret: &str) -> String {
@@ -1313,19 +1370,18 @@ fn render_official_pma_config_inc(secret: &str) -> String {
         "<?php\n\
 declare(strict_types=1);\n\
 $cfg['blowfish_secret'] = '{secret}';\n\
-$ferrousSsoFile = '{sso_file}';\n\
-$ferrousSsoLegacyFile = '{sso_legacy_file}';\n\
-$ferrousSsoActive = !empty($_SERVER['HTTP_X_FERROUS_PMA_AUTH'])\n\
+$expectedProxyTok = (string) getenv('FERROUS_PMA_PROXY_TOKEN');\n\
+$hdrProxyTok = (string) ($_SERVER['HTTP_X_FERROUS_PMA_PROXY_TOKEN'] ?? '');\n\
+$proxyVerified = (($_SERVER['REMOTE_ADDR'] ?? '') === '127.0.0.1')\n\
+    && $expectedProxyTok !== ''\n\
+    && $hdrProxyTok !== ''\n\
+    && hash_equals($expectedProxyTok, $hdrProxyTok);\n\
+$ferrousSsoActive = $proxyVerified\n\
+    && !empty($_SERVER['HTTP_X_FERROUS_PMA_AUTH'])\n\
     && $_SERVER['HTTP_X_FERROUS_PMA_AUTH'] === '1';\n\
 $ferrousSsoPass = '';\n\
-if ($ferrousSsoActive) {{\n\
-    if (!empty($_SERVER['HTTP_X_FERROUS_PMA_PASS'])) {{\n\
-        $ferrousSsoPass = trim((string) $_SERVER['HTTP_X_FERROUS_PMA_PASS']);\n\
-    }} elseif (is_readable($ferrousSsoFile)) {{\n\
-        $ferrousSsoPass = trim((string) @file_get_contents($ferrousSsoFile));\n\
-    }} elseif (is_readable($ferrousSsoLegacyFile)) {{\n\
-        $ferrousSsoPass = trim((string) @file_get_contents($ferrousSsoLegacyFile));\n\
-    }}\n\
+if ($ferrousSsoActive && !empty($_SERVER['HTTP_X_FERROUS_PMA_PASS'])) {{\n\
+    $ferrousSsoPass = trim((string) $_SERVER['HTTP_X_FERROUS_PMA_PASS']);\n\
 }}\n\
 for ($i = 1; $i <= 2; $i++) {{\n\
     $cfg['Servers'][$i]['verbose'] = $i === 1\n\
@@ -1379,14 +1435,19 @@ $cfg['SaveDir'] = '';\n\
 $cfg['TempDir'] = '{OFFICIAL_PMA_TMP_DIR}';\n\
 $cfg['AllowThirdPartyFraming'] = 'sameorigin';\n\
 $cfg['ExecTimeLimit'] = 300;\n\
-$cfg['SendErrorReports'] = 'never';\n",
-        sso_file = crate::modules::databases::MYPHPADMIN_SSO_PASS_FILE,
-        sso_legacy_file = crate::modules::databases::MYPHPADMIN_SSO_PASS_FILE_LEGACY
+$cfg['SendErrorReports'] = 'never';\n"
     )
 }
 
 fn render_official_pma_router_php() -> &'static str {
     r#"<?php
+$expectedProxyTok = (string) getenv('FERROUS_PMA_PROXY_TOKEN');
+$hdrProxyTok = (string) ($_SERVER['HTTP_X_FERROUS_PMA_PROXY_TOKEN'] ?? '');
+if (($_SERVER['REMOTE_ADDR'] ?? '') !== '127.0.0.1' || $expectedProxyTok === '' || $hdrProxyTok === '' || !hash_equals($expectedProxyTok, $hdrProxyTok)) {
+    http_response_code(403);
+    echo 'Forbidden';
+    exit;
+}
 $isHttps = !empty($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower($_SERVER['HTTP_X_FORWARDED_PROTO']) === 'https';
 if ($isHttps) {
     $_SERVER['HTTPS'] = 'on';
@@ -1472,7 +1533,8 @@ require $real;
 "#
 }
 
-fn render_official_pma_systemd_unit(php_bin: &str) -> String {
+fn render_official_pma_systemd_unit(php_bin: &str, service_user: &str) -> String {
+    let pma_env_file = crate::modules::databases::PMA_WORKER_ENV_FILE;
     format!(
         "[Unit]\n\
 Description=FerrousPanel Myphpadmin Worker (127.0.0.1:{OFFICIAL_PMA_PORT})\n\
@@ -1480,15 +1542,25 @@ After=network.target mariadb.service mysql.service\n\
 \n\
 [Service]\n\
 Type=simple\n\
-User=www-data\n\
-Group=www-data\n\
+User={service_user}\n\
+Group={service_user}\n\
 WorkingDirectory={OFFICIAL_PMA_DIR}\n\
 Environment=PHP_CLI_SERVER_WORKERS=4\n\
+EnvironmentFile={pma_env_file}\n\
 ExecStart={php_bin} -S 127.0.0.1:{OFFICIAL_PMA_PORT} -d upload_max_filesize=128M -d post_max_size=128M -d memory_limit=256M -d max_execution_time=300 -t /www/server {OFFICIAL_PMA_ROUTER}\n\
 Restart=always\n\
 RestartSec=2\n\
 NoNewPrivileges=true\n\
 PrivateTmp=true\n\
+ProtectSystem=strict\n\
+ProtectHome=true\n\
+ProtectKernelTunables=true\n\
+ProtectKernelModules=true\n\
+ProtectControlGroups=true\n\
+RestrictSUIDSGID=true\n\
+LockPersonality=true\n\
+CapabilityBoundingSet=\n\
+ReadWritePaths={OFFICIAL_PMA_TMP_DIR} {OFFICIAL_PMA_DIR}\n\
 \n\
 [Install]\n\
 WantedBy=multi-user.target\n"
@@ -1506,16 +1578,19 @@ fn set_dir_mode(path: &str, mode: u32) {
 fn ensure_config_allows_sameorigin_frame(cfg_inc: &Path) {
     if let Ok(content) = std::fs::read_to_string(cfg_inc) {
         if !content.contains("HTTP_X_FERROUS_PMA_PASS")
+            || !content.contains("HTTP_X_FERROUS_PMA_PROXY_TOKEN")
+            || content.contains("myphpadmin.sso.key")
             || !content.contains("PmaNoRelation_DisableWarning")
             || !content.contains("pma__bookmark")
             || !content.contains("FPSql & Database")
         {
-            let secret = generate_blowfish_secret();
-            let _ = atomic_write_file(
-                cfg_inc,
-                render_official_pma_config_inc(&secret).as_bytes(),
-                0o644,
-            );
+            if let Ok(secret) = generate_blowfish_secret() {
+                let _ = atomic_write_file(
+                    cfg_inc,
+                    render_official_pma_config_inc(&secret).as_bytes(),
+                    0o640,
+                );
+            }
         }
     }
 }
@@ -1711,32 +1786,19 @@ pub async fn install_or_repair_official_phpmyadmin(
         }
     }
 
-    // 3. Prepare tmp dir, config.inc.php, router, directory permissions, SSO account, and systemd unit on 127.0.0.1:18889.
+    // 3. Prepare tmp dir, config.inc.php, router, directory permissions, SSO account, proxy secret, and systemd unit on 127.0.0.1:18889.
     std::fs::create_dir_all(OFFICIAL_PMA_TMP_DIR)?;
-    set_dir_mode("/var/lib/phpmyadmin", 0o755);
+    set_dir_mode("/var/lib/phpmyadmin", 0o750);
     set_dir_mode(OFFICIAL_PMA_TMP_DIR, 0o770);
     set_dir_mode(OFFICIAL_PMA_DIR, 0o755);
 
+    let _ = crate::modules::databases::ensure_pma_worker_proxy_token()?;
+    let service_user = ensure_dedicated_service_user(executor, "ferrous-pma").await;
     let _ = crate::modules::databases::ensure_myphpadmin_sso_mysql_account(executor).await;
-    if executor.is_binary_available(AllowedBinary::Chown)
-        && Path::new(crate::modules::databases::MYPHPADMIN_SSO_PASS_FILE).is_file()
-    {
-        let _ = executor
-            .run(
-                AllowedBinary::Chown,
-                &[
-                    "root:www-data",
-                    crate::modules::databases::MYPHPADMIN_SSO_PASS_FILE,
-                ],
-                Duration::from_secs(5),
-            )
-            .await;
-        set_dir_mode(crate::modules::databases::MYPHPADMIN_SSO_PASS_FILE, 0o640);
-    }
 
     let cfg_inc = pma_dir.join("config.inc.php");
     if !cfg_inc.is_file() {
-        let secret = generate_blowfish_secret();
+        let secret = generate_blowfish_secret()?;
         atomic_write_file(&cfg_inc, render_official_pma_config_inc(&secret).as_bytes(), 0o640)?;
     } else {
         ensure_config_allows_sameorigin_frame(&cfg_inc);
@@ -1748,12 +1810,13 @@ pub async fn install_or_repair_official_phpmyadmin(
     )?;
 
     if executor.is_binary_available(AllowedBinary::Chown) {
+        let owner_spec = format!("{service_user}:{service_user}");
         let _ = executor
             .run(
                 AllowedBinary::Chown,
                 &[
                     "-R",
-                    "www-data:www-data",
+                    &owner_spec,
                     OFFICIAL_PMA_DIR,
                     OFFICIAL_PMA_TMP_DIR,
                 ],
@@ -1764,7 +1827,7 @@ pub async fn install_or_repair_official_phpmyadmin(
 
     atomic_write_file(
         Path::new(OFFICIAL_PMA_UNIT_PATH),
-        render_official_pma_systemd_unit(php_bin).as_bytes(),
+        render_official_pma_systemd_unit(php_bin, &service_user).as_bytes(),
         0o644,
     )?;
 
@@ -1828,11 +1891,11 @@ pub async fn install_or_repair_official_phpmyadmin(
 }
 
 pub async fn redirect_phpmyadmin_slash(req: HttpRequest) -> HttpResponse {
-    let qs = req.query_string();
-    let loc = if qs.is_empty() {
+    let cleaned_qs = strip_fp_sso_from_query(req.query_string());
+    let loc = if cleaned_qs.is_empty() {
         "/phpmyadmin/".to_string()
     } else {
-        format!("/phpmyadmin/?{qs}")
+        format!("/phpmyadmin/?{cleaned_qs}")
     };
     HttpResponse::Found()
         .insert_header(("Location", loc))
@@ -1920,6 +1983,14 @@ fn render_official_pma_launcher_html(version: &str) -> String {
       const btn = document.getElementById('btnInstallOfficial');
       const msg = document.getElementById('msg');
       const authBox = document.getElementById('inlineAuthBox');
+      let csrfToken = '';
+
+      try {
+        localStorage.removeItem('fp_token');
+        localStorage.removeItem('fp_session_token');
+        sessionStorage.removeItem('fp_pma_token');
+        sessionStorage.removeItem('fp_token');
+      } catch (_) {}
 
       function showMsg(text, kind) {
         msg.style.display = 'block';
@@ -1936,14 +2007,20 @@ fn render_official_pma_launcher_html(version: &str) -> String {
         msg.textContent = text;
       }
 
-      async function runInstall(explicitToken) {
+      async function runInstall() {
         btn.disabled = true;
         btn.textContent = 'Đang tải & khởi chạy __PMA_NAME__…';
         showMsg('Đang cài đặt __PMA_NAME__ từ files.phpmyadmin.net (khoảng 10–30 giây)…', 'info');
         try {
-          const tok = explicitToken || sessionStorage.getItem('fp_pma_token') || sessionStorage.getItem('fp_token') || localStorage.getItem('fp_token') || '';
+          if (!csrfToken) {
+            const sResp = await fetch(apiBase + '/auth/session', { credentials: 'same-origin' });
+            if (sResp.ok) {
+              const sData = await sResp.json().catch(() => ({}));
+              if (sData && sData.csrfToken) csrfToken = sData.csrfToken;
+            }
+          }
           const headers = { 'Content-Type': 'application/json', 'X-Requested-With': 'FerrousPanel-UI' };
-          if (tok) headers['Authorization'] = 'Bearer ' + tok;
+          if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
           const resp = await fetch(apiBase + '/databases/phpmyadmin/install', {
             method: 'POST',
             credentials: 'same-origin',
@@ -1970,7 +2047,7 @@ fn render_official_pma_launcher_html(version: &str) -> String {
         }
       }
 
-      btn.addEventListener('click', () => runInstall(''));
+      btn.addEventListener('click', () => runInstall());
 
       authBox.addEventListener('submit', async function (ev) {
         ev.preventDefault();
@@ -1988,12 +2065,12 @@ fn render_official_pma_launcher_html(version: &str) -> String {
             })
           });
           const d = await r.json().catch(() => ({}));
-          if (!r.ok || !d.token) {
+          if (!r.ok || !d.success) {
             throw new Error(d.error || 'Sai tài khoản hoặc mật khẩu quản trị Panel.');
           }
-          sessionStorage.setItem('fp_pma_token', d.token);
+          csrfToken = d.csrfToken || '';
           authBox.style.display = 'none';
-          await runInstall(d.token);
+          await runInstall();
         } catch (e) {
           showMsg(e.message || 'Đăng nhập thất bại.', 'err');
         } finally {
@@ -2025,7 +2102,25 @@ fn strip_fp_sso_from_query(query: &str) -> String {
         .join("&")
 }
 
+fn is_pma_client_ip_allowed(req: &HttpRequest, state: &AppState) -> bool {
+    let Ok(Some(settings)) = state
+        .modules
+        .get_json::<serde_json::Value>("ferrous_admin_pma_settings")
+    else {
+        return true;
+    };
+    let Some(raw) = settings.get("pmaAllowedIps").and_then(|v| v.as_str()) else {
+        return true;
+    };
+    let client_ip_str = crate::auth::rate_limit::extract_client_ip(req, &state.config);
+    crate::auth::rate_limit::ip_matches_allowlist(&client_ip_str, raw)
+}
+
 fn verify_panel_session_for_pma(req: &HttpRequest, state: &AppState) -> (bool, Option<String>) {
+    if !is_pma_client_ip_allowed(req, state) {
+        return (false, None);
+    }
+
     let query_tok = req
         .uri()
         .query()
@@ -2035,7 +2130,6 @@ fn verify_panel_session_for_pma(req: &HttpRequest, state: &AppState) -> (bool, O
             .map(|c| c.value().trim().to_string()),
         req.cookie("fp_pma_sso")
             .map(|c| c.value().trim().to_string()),
-        query_tok.clone(),
         req.headers()
             .get("authorization")
             .and_then(|v| v.to_str().ok())
@@ -2045,6 +2139,7 @@ fn verify_panel_session_for_pma(req: &HttpRequest, state: &AppState) -> (bool, O
             .get("x-fp-session")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.trim().to_string()),
+        query_tok,
     ];
 
     for cand in candidates.into_iter().flatten() {
@@ -2060,10 +2155,6 @@ fn verify_panel_session_for_pma(req: &HttpRequest, state: &AppState) -> (bool, O
         }
     }
 
-    let client_ip = crate::auth::rate_limit::extract_client_ip(req, &state.config);
-    if state.auth_store.has_active_session_for_ip(&client_ip) {
-        return (true, None);
-    }
     (false, None)
 }
 
@@ -2086,49 +2177,72 @@ async fn resolve_myphpadmin_sso_password(state: &AppState) -> Option<String> {
     )
     .await;
     if let Some((_, pw)) = ensured {
-        if state
-            .webserver
-            .executor()
-            .is_binary_available(AllowedBinary::Chown)
-            && Path::new(crate::modules::databases::MYPHPADMIN_SSO_PASS_FILE).is_file()
-        {
-            let _ = state
-                .webserver
-                .executor()
-                .run(
-                    AllowedBinary::Chown,
-                    &[
-                        "root:www-data",
-                        crate::modules::databases::MYPHPADMIN_SSO_PASS_FILE,
-                    ],
-                    Duration::from_secs(5),
-                )
-                .await;
-            set_dir_mode(crate::modules::databases::MYPHPADMIN_SSO_PASS_FILE, 0o640);
-        }
         if let Ok(mut guard) = cache.lock() {
             *guard = Some((Instant::now(), pw.clone()));
         }
         return Some(pw);
     }
 
-    std::fs::read_to_string(crate::modules::databases::MYPHPADMIN_SSO_PASS_FILE)
-        .ok()
-        .or_else(|| {
-            std::fs::read_to_string(crate::modules::databases::MYPHPADMIN_SSO_PASS_FILE_LEGACY).ok()
-        })
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    use std::io::Read as _;
+
+    let Ok(file) = std::fs::File::open(crate::modules::databases::MYPHPADMIN_SSO_PASS_FILE) else {
+        return None;
+    };
+    let mut buf = String::new();
+    let Ok(n) = file.take(4097).read_to_string(&mut buf) else {
+        return None;
+    };
+    if n > 4096 {
+        return None;
+    }
+    let trimmed = buf.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
 }
 
 /// Reverse-proxies `/phpmyadmin/*` (all HTTP methods, cookies, sessions, SQL uploads/exports)
-/// to the Myphpadmin worker on `127.0.0.1:18889`, auto-healing & auto-starting the systemd unit
-/// if installed on disk, or serving the Dual-Mode 1-Click Launcher if not yet installed.
+/// to the Myphpadmin worker on `127.0.0.1:18889`, strictly requiring a verified cryptographic
+/// FerrousPanel admin session before opening or forwarding any upstream request.
 pub async fn serve_official_phpmyadmin(
     req: HttpRequest,
     body: web::Bytes,
     state: web::Data<AppState>,
 ) -> HttpResponse {
+    let method = req.method().as_str();
+    let path = req.uri().path();
+
+    if !is_pma_client_ip_allowed(&req, &state) {
+        return HttpResponse::Forbidden()
+            .content_type("text/plain; charset=utf-8")
+            .body("Access denied by phpMyAdmin IP allowlist");
+    }
+
+    let (sso_authorized, verified_token) = verify_panel_session_for_pma(&req, &state);
+    if !sso_authorized {
+        let pma_installed = Path::new(OFFICIAL_PMA_DIR).join("index.php").is_file();
+        if !pma_installed && req.method() == actix_web::http::Method::GET && path == "/phpmyadmin/"
+        {
+            let ver = detect_installed_pma_version();
+            return HttpResponse::Ok()
+                .content_type("text/html; charset=utf-8")
+                .insert_header(("Cache-Control", "no-store"))
+                .body(render_official_pma_launcher_html(&ver));
+        }
+        if req.method() == actix_web::http::Method::GET && path == "/phpmyadmin/" {
+            return HttpResponse::Found()
+                .insert_header(("Location", "/FPDatabase/"))
+                .insert_header(("Cache-Control", "no-store"))
+                .finish();
+        }
+        return HttpResponse::Unauthorized()
+            .content_type("text/plain; charset=utf-8")
+            .insert_header(("Cache-Control", "no-store"))
+            .body("Authentication required to access Myphpadmin");
+    }
+
     if state.config.is_production() {
         let cfg_inc = Path::new(OFFICIAL_PMA_DIR).join("config.inc.php");
         if cfg_inc.is_file() {
@@ -2146,9 +2260,11 @@ pub async fn serve_official_phpmyadmin(
             .executor()
             .is_binary_available(AllowedBinary::Systemctl)
     {
-        // Auto-migrate stale unit files that used privileged port 889 (which fails under User=www-data).
         let unit_needs_rewrite = match std::fs::read_to_string(OFFICIAL_PMA_UNIT_PATH) {
-            Ok(txt) => !txt.contains(&format!("127.0.0.1:{OFFICIAL_PMA_PORT}")),
+            Ok(txt) => {
+                !txt.contains(&format!("127.0.0.1:{OFFICIAL_PMA_PORT}"))
+                    || !txt.contains("EnvironmentFile=")
+            }
             Err(_) => true,
         };
         if unit_needs_rewrite {
@@ -2156,9 +2272,15 @@ pub async fn serve_official_phpmyadmin(
                 set_dir_mode("/www", 0o755);
                 set_dir_mode("/www/server", 0o755);
                 let _ = std::fs::create_dir_all(OFFICIAL_PMA_TMP_DIR);
-                set_dir_mode("/var/lib/phpmyadmin", 0o755);
+                set_dir_mode("/var/lib/phpmyadmin", 0o750);
                 set_dir_mode(OFFICIAL_PMA_TMP_DIR, 0o770);
-                ensure_config_allows_sameorigin_frame(&Path::new(OFFICIAL_PMA_DIR).join("config.inc.php"));
+                let _ = crate::modules::databases::ensure_pma_worker_proxy_token();
+                let service_user =
+                    ensure_dedicated_service_user(state.webserver.executor().as_ref(), "ferrous-pma")
+                        .await;
+                ensure_config_allows_sameorigin_frame(
+                    &Path::new(OFFICIAL_PMA_DIR).join("config.inc.php"),
+                );
                 let _ = atomic_write_file(
                     Path::new(OFFICIAL_PMA_ROUTER),
                     render_official_pma_router_php().as_bytes(),
@@ -2166,13 +2288,17 @@ pub async fn serve_official_phpmyadmin(
                 );
                 let _ = atomic_write_file(
                     Path::new(OFFICIAL_PMA_UNIT_PATH),
-                    render_official_pma_systemd_unit(php_bin).as_bytes(),
+                    render_official_pma_systemd_unit(php_bin, &service_user).as_bytes(),
                     0o644,
                 );
                 let _ = state
                     .webserver
                     .executor()
-                    .run(AllowedBinary::Systemctl, &["daemon-reload"], Duration::from_secs(8))
+                    .run(
+                        AllowedBinary::Systemctl,
+                        &["daemon-reload"],
+                        Duration::from_secs(8),
+                    )
                     .await;
             }
         }
@@ -2202,12 +2328,14 @@ pub async fn serve_official_phpmyadmin(
             .body(render_official_pma_launcher_html(&ver));
     };
 
-    let method = req.method().as_str();
-    let path = req.uri().path();
-    let (sso_authorized, verified_token) = verify_panel_session_for_pma(&req, &state);
-    let mut sso_password_hdr: Option<String> = None;
+    let Ok(proxy_token) = crate::modules::databases::ensure_pma_worker_proxy_token() else {
+        return HttpResponse::InternalServerError()
+            .content_type("text/plain; charset=utf-8")
+            .body("Failed to initialize phpMyAdmin proxy token");
+    };
 
-    if sso_authorized && state.config.is_production() {
+    let mut sso_password_hdr: Option<String> = None;
+    if state.config.is_production() {
         sso_password_hdr = resolve_myphpadmin_sso_password(&state).await;
         if path.ends_with('/') || path.ends_with(".php") {
             crate::modules::databases::reconcile_live_mariadb_schemas_into_store(
@@ -2228,21 +2356,9 @@ pub async fn serve_official_phpmyadmin(
     } else {
         path.to_string()
     };
-    let (host, scheme) = {
-        let conn_info = req.connection_info();
-        let fwd_proto = req
-            .headers()
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        (
-            conn_info.host().to_string(),
-            fwd_proto.unwrap_or_else(|| conn_info.scheme().to_string()),
-        )
-    };
+    let is_https = crate::auth::rate_limit::request_is_https(&req, &state.config);
+    let host = crate::auth::rate_limit::effective_request_host(&req, &state.config);
+    let scheme = if is_https { "https" } else { "http" };
 
     let mut raw_req = Vec::with_capacity(512 + body.len());
     raw_req.extend_from_slice(format!("{method} {target_uri} HTTP/1.1\r\n").as_bytes());
@@ -2250,12 +2366,11 @@ pub async fn serve_official_phpmyadmin(
     raw_req.extend_from_slice(b"Connection: close\r\n");
     raw_req.extend_from_slice(format!("X-Forwarded-Host: {host}\r\n").as_bytes());
     raw_req.extend_from_slice(format!("X-Forwarded-Proto: {scheme}\r\n").as_bytes());
-    if sso_authorized {
-        raw_req.extend_from_slice(b"X-Ferrous-PMA-Auth: 1\r\n");
-        if let Some(ref pw) = sso_password_hdr {
-            if !pw.contains('\r') && !pw.contains('\n') {
-                raw_req.extend_from_slice(format!("X-Ferrous-PMA-Pass: {pw}\r\n").as_bytes());
-            }
+    raw_req.extend_from_slice(format!("X-Ferrous-PMA-Proxy-Token: {proxy_token}\r\n").as_bytes());
+    raw_req.extend_from_slice(b"X-Ferrous-PMA-Auth: 1\r\n");
+    if let Some(ref pw) = sso_password_hdr {
+        if !pw.contains('\r') && !pw.contains('\n') {
+            raw_req.extend_from_slice(format!("X-Ferrous-PMA-Pass: {pw}\r\n").as_bytes());
         }
     }
 
@@ -2277,6 +2392,7 @@ pub async fn serve_official_phpmyadmin(
                 | "x-forwarded-proto"
                 | "x-ferrous-pma-auth"
                 | "x-ferrous-pma-pass"
+                | "x-ferrous-pma-proxy-token"
         ) {
             continue;
         }
@@ -2316,7 +2432,7 @@ pub async fn serve_official_phpmyadmin(
             .body("Myphpadmin worker timed out");
     }
 
-    if sso_authorized && state.config.is_production() && method != "GET" && method != "HEAD" {
+    if state.config.is_production() && method != "GET" && method != "HEAD" {
         crate::modules::databases::reconcile_live_mariadb_schemas_into_store(
             &state.modules,
             state.webserver.executor().as_ref(),
@@ -2342,13 +2458,18 @@ pub async fn serve_official_phpmyadmin(
         .unwrap_or(StatusCode::OK);
 
     let mut builder = HttpResponse::build(status_code);
+    let secure_attr = if state.config.secure_cookie || is_https {
+        "; Secure"
+    } else {
+        ""
+    };
     if let Some(tok) = verified_token {
         if !tok.contains(';') {
             if req.cookie(crate::auth::middleware::SESSION_COOKIE_NAME).is_none() {
                 builder.append_header((
                     "Set-Cookie",
                     format!(
-                        "{}={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400",
+                        "{}={tok}; Path=/; HttpOnly; SameSite=Strict{secure_attr}; Max-Age=86400",
                         crate::auth::middleware::SESSION_COOKIE_NAME
                     ),
                 ));
@@ -2356,7 +2477,9 @@ pub async fn serve_official_phpmyadmin(
             if req.cookie("fp_pma_sso").is_none() {
                 builder.append_header((
                     "Set-Cookie",
-                    format!("fp_pma_sso={tok}; Path=/phpmyadmin; HttpOnly; SameSite=Lax; Max-Age=86400"),
+                    format!(
+                        "fp_pma_sso={tok}; Path=/phpmyadmin; HttpOnly; SameSite=Strict{secure_attr}; Max-Age=86400"
+                    ),
                 ));
             }
         }
@@ -2387,8 +2510,15 @@ pub async fn serve_official_phpmyadmin(
             continue;
         }
         if lower == "content-security-policy" {
-            let rewritten = val_trim.replace("frame-ancestors 'none'", "frame-ancestors 'self'");
-            builder.append_header((key_trim.to_string(), rewritten));
+            let clean_csp = if val_trim.contains("https:") || val_trim.contains("http:") {
+                "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; object-src 'none'; base-uri 'self';"
+                    .to_string()
+            } else if val_trim.contains("frame-ancestors 'none'") {
+                val_trim.replace("frame-ancestors 'none'", "frame-ancestors 'self'")
+            } else {
+                val_trim.to_string()
+            };
+            builder.append_header((key_trim.to_string(), clean_csp));
             continue;
         }
         if lower == "location" {
@@ -2757,7 +2887,7 @@ if not has_local_server and os.path.isfile(setup_py) and os.path.isfile(servers_
 "#
 }
 
-fn render_pgadmin_systemd_unit() -> String {
+fn render_pgadmin_systemd_unit(service_user: &str) -> String {
     format!(
         "# {OFFICIAL_PGADMIN_CONFIG_MARKER}\n\
 [Unit]\n\
@@ -2766,8 +2896,8 @@ After=network.target postgresql.service\n\
 \n\
 [Service]\n\
 Type=simple\n\
-User=www-data\n\
-Group=www-data\n\
+User={service_user}\n\
+Group={service_user}\n\
 WorkingDirectory={OFFICIAL_PGADMIN_STATE_DIR}\n\
 Environment=HOME={OFFICIAL_PGADMIN_STATE_DIR}\n\
 Environment=PYTHONPATH={OFFICIAL_PGADMIN_STATE_DIR}\n\
@@ -2779,6 +2909,15 @@ Restart=always\n\
 RestartSec=3\n\
 NoNewPrivileges=true\n\
 PrivateTmp=true\n\
+ProtectSystem=strict\n\
+ProtectHome=true\n\
+ProtectKernelTunables=true\n\
+ProtectKernelModules=true\n\
+ProtectControlGroups=true\n\
+RestrictSUIDSGID=true\n\
+LockPersonality=true\n\
+CapabilityBoundingSet=\n\
+ReadWritePaths={OFFICIAL_PGADMIN_STATE_DIR}\n\
 \n\
 [Install]\n\
 WantedBy=multi-user.target\n",
@@ -2867,9 +3006,14 @@ pub async fn install_or_repair_official_pgadmin(
             .run(
                 AllowedBinary::Git,
                 &[
+                    "-c",
+                    "protocol.file.allow=never",
+                    "-c",
+                    "core.symlinks=false",
                     "clone",
                     "--depth",
                     "1",
+                    "--",
                     "https://github.com/pgadmin-org/pgadmin4.git",
                     OFFICIAL_PGADMIN_REPO_DIR,
                 ],
@@ -2881,7 +3025,7 @@ pub async fn install_or_repair_official_pgadmin(
     // 2. Create isolated virtualenv /var/lib/pgadmin/venv and install verified pgadmin4==9.18 + gunicorn wheels.
     std::fs::create_dir_all("/var/lib/pgadmin/data/sessions")?;
     std::fs::create_dir_all("/var/lib/pgadmin/data/storage")?;
-    set_dir_mode(OFFICIAL_PGADMIN_STATE_DIR, 0o755);
+    set_dir_mode(OFFICIAL_PGADMIN_STATE_DIR, 0o750);
 
     if !Path::new("/var/lib/pgadmin/venv/bin/python3").is_file() {
         let venv_out = executor
@@ -2931,8 +3075,11 @@ pub async fn install_or_repair_official_pgadmin(
         }
     }
 
-    // 3. Provision PostgreSQL SSO account + pgpass + pgAdmin config_local.py + servers.json.
-    let _ = crate::modules::databases::ensure_pgadmin_sso_postgres_account(executor).await;
+    // 3. Provision dedicated pgadmin service user, PostgreSQL SSO account + pgpass + pgAdmin config.
+    let service_user = ensure_dedicated_service_user(executor, "ferrous-pgadmin").await;
+    let _ =
+        crate::modules::databases::ensure_pgadmin_sso_postgres_account(executor, &service_user)
+            .await;
     LAST_PGADMIN_ACCOUNT_SYNC_SECS.store(
         current_epoch_secs(),
         std::sync::atomic::Ordering::Relaxed,
@@ -2972,10 +3119,11 @@ pub async fn install_or_repair_official_pgadmin(
     }
 
     if executor.is_binary_available(AllowedBinary::Chown) {
+        let owner_spec = format!("{service_user}:{service_user}");
         let _ = executor
             .run(
                 AllowedBinary::Chown,
-                &["-R", "www-data:www-data", OFFICIAL_PGADMIN_STATE_DIR],
+                &["-R", &owner_spec, OFFICIAL_PGADMIN_STATE_DIR],
                 Duration::from_secs(20),
             )
             .await;
@@ -2985,7 +3133,7 @@ pub async fn install_or_repair_official_pgadmin(
 
     atomic_write_file(
         Path::new(OFFICIAL_PGADMIN_UNIT_PATH),
-        render_pgadmin_systemd_unit().as_bytes(),
+        render_pgadmin_systemd_unit(&service_user).as_bytes(),
         0o644,
     )?;
 
@@ -3049,11 +3197,11 @@ pub async fn install_or_repair_official_pgadmin(
 }
 
 pub async fn redirect_pgadmin_slash(req: HttpRequest) -> HttpResponse {
-    let qs = req.query_string();
-    let loc = if qs.is_empty() {
+    let cleaned_qs = strip_fp_sso_from_query(req.query_string());
+    let loc = if cleaned_qs.is_empty() {
         "/pgadmin/".to_string()
     } else {
-        format!("/pgadmin/?{qs}")
+        format!("/pgadmin/?{cleaned_qs}")
     };
     HttpResponse::Found()
         .insert_header(("Location", loc))
@@ -3110,6 +3258,14 @@ fn render_official_pgadmin_launcher_html(version: &str, require_login_only: bool
       const btn = document.getElementById('btnInstallPgAdmin');
       const msg = document.getElementById('msg');
       const authBox = document.getElementById('inlineAuthBox');
+      let csrfToken = '';
+
+      try {
+        localStorage.removeItem('fp_session_token');
+        localStorage.removeItem('fp_token');
+        sessionStorage.removeItem('fp_pma_token');
+        sessionStorage.removeItem('fp_session_token');
+      } catch (_) {}
 
       function showMsg(text, kind) {
         msg.style.display = 'block';
@@ -3118,16 +3274,22 @@ fn render_official_pgadmin_launcher_html(version: &str, require_login_only: bool
         msg.textContent = text;
       }
 
-      async function runInstall(explicitToken) {
+      async function runInstall() {
         if (btn) {
           btn.disabled = true;
           btn.textContent = 'Đang clone & khởi chạy __PGA_NAME__…';
         }
         showMsg('Đang clone pgAdmin 4 & cấu hình đồng bộ PostgreSQL (khoảng 30–90 giây lần đầu)…', 'info');
         try {
-          const tok = explicitToken || sessionStorage.getItem('fp_pma_token') || sessionStorage.getItem('fp_session_token') || localStorage.getItem('fp_session_token') || '';
+          if (!csrfToken) {
+            const sResp = await fetch(apiBase + '/auth/session', { credentials: 'same-origin' });
+            if (sResp.ok) {
+              const sData = await sResp.json().catch(() => ({}));
+              if (sData && sData.csrfToken) csrfToken = sData.csrfToken;
+            }
+          }
           const headers = { 'Content-Type': 'application/json', 'X-Requested-With': 'FerrousPanel-UI' };
-          if (tok) headers['Authorization'] = 'Bearer ' + tok;
+          if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
           const resp = await fetch(apiBase + '/databases/pgadmin/install', {
             method: 'POST',
             credentials: 'same-origin',
@@ -3143,15 +3305,14 @@ fn render_official_pgadmin_launcher_html(version: &str, require_login_only: bool
           }
           if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status + ' — Cài đặt thất bại.'));
           showMsg('Đã kích hoạt ' + (data.displayName || '__PGA_NAME__') + '! Đang mở…', 'ok');
-          const nextUrl = tok ? ('/pgadmin/?fp_sso=' + encodeURIComponent(tok)) : '/pgadmin/';
-          setTimeout(() => { window.location.href = nextUrl; }, 500);
+          setTimeout(() => { window.location.href = '/pgadmin/'; }, 500);
         } catch (e) {
           if (btn) { btn.disabled = false; btn.textContent = 'Thử kích hoạt lại'; }
           showMsg(e.message || 'Không thể cài đặt __PGA_NAME__.', 'err');
         }
       }
 
-      if (btn) btn.addEventListener('click', () => runInstall(''));
+      if (btn) btn.addEventListener('click', () => runInstall());
 
       authBox.addEventListener('submit', async function (ev) {
         ev.preventDefault();
@@ -3169,14 +3330,14 @@ fn render_official_pgadmin_launcher_html(version: &str, require_login_only: bool
             })
           });
           const d = await r.json().catch(() => ({}));
-          if (!r.ok || !d.token) throw new Error(d.error || 'Sai tài khoản hoặc mật khẩu.');
-          sessionStorage.setItem('fp_pma_token', d.token);
+          if (!r.ok || !d.success) throw new Error(d.error || 'Sai tài khoản hoặc mật khẩu.');
+          csrfToken = d.csrfToken || '';
           if (requireLoginOnly) {
-            window.location.href = '/pgadmin/?fp_sso=' + encodeURIComponent(d.token);
+            window.location.href = '/pgadmin/';
             return;
           }
           authBox.style.display = 'none';
-          await runInstall(d.token);
+          await runInstall();
         } catch (e) {
           showMsg(e.message || 'Đăng nhập thất bại.', 'err');
         } finally {
@@ -3204,7 +3365,9 @@ fn render_official_pgadmin_launcher_html(version: &str, require_login_only: bool
 }
 
 fn verify_panel_session_for_pgadmin(req: &HttpRequest, state: &AppState) -> (bool, Option<String>) {
-    // Check explicit `?fp_sso=` / header / main cookie first so fresh tokens override stale cookies.
+    if !is_pma_client_ip_allowed(req, state) {
+        return (false, None);
+    }
     let (pma_ok, pma_tok) = verify_panel_session_for_pma(req, state);
     if pma_ok {
         return (true, pma_tok);
@@ -3248,20 +3411,60 @@ pub async fn forward_pgadmin_http_stream(
         path.to_string()
     };
 
-    let (host, scheme) = {
-        let conn_info = req.connection_info();
-        let fwd_proto = req
-            .headers()
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        (
-            conn_info.host().to_string(),
-            fwd_proto.unwrap_or_else(|| conn_info.scheme().to_string()),
-        )
+    let (host, scheme) = if let Some(state) = req.app_data::<web::Data<AppState>>() {
+        let is_https = crate::auth::rate_limit::request_is_https(req, &state.config);
+        let h = crate::auth::rate_limit::effective_request_host(req, &state.config);
+        (h, if is_https { "https".to_string() } else { "http".to_string() })
+    } else {
+        let is_loopback_peer = req
+            .peer_addr()
+            .map(|a| a.ip().is_loopback())
+            .unwrap_or(true);
+        let fwd_proto = if is_loopback_peer {
+            req.headers()
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
+                .map(str::trim)
+                .filter(|s| matches!(s.to_ascii_lowercase().as_str(), "http" | "https"))
+                .map(|s| s.to_ascii_lowercase())
+        } else {
+            None
+        };
+        let resolved_scheme = if req.app_config().secure() {
+            "https".to_string()
+        } else {
+            fwd_proto.unwrap_or_else(|| "http".to_string())
+        };
+        let fwd_host = if is_loopback_peer {
+            req.headers()
+                .get("x-forwarded-host")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
+                .map(str::trim)
+                .filter(|h| !h.is_empty() && !h.contains('\r') && !h.contains('\n'))
+                .map(str::to_string)
+        } else {
+            None
+        };
+        let resolved_host = fwd_host
+            .or_else(|| {
+                req.headers()
+                    .get(actix_web::http::header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty() && !h.contains('\r') && !h.contains('\n'))
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                req.uri()
+                    .authority()
+                    .map(|a| a.as_str().trim())
+                    .filter(|h| !h.is_empty() && !h.contains('\r') && !h.contains('\n'))
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "localhost".to_string());
+        (resolved_host, resolved_scheme)
     };
 
     let mut raw_req = Vec::with_capacity(512 + body.len());
@@ -3350,6 +3553,11 @@ pub async fn forward_pgadmin_http_stream(
         .unwrap_or(StatusCode::OK);
 
     let mut builder = HttpResponse::build(status_code);
+    let secure_attr = if scheme.eq_ignore_ascii_case("https") {
+        "; Secure"
+    } else {
+        ""
+    };
     if let Some(tok) = verified_token {
         if !tok.contains(';') {
             if req
@@ -3361,7 +3569,7 @@ pub async fn forward_pgadmin_http_stream(
                 builder.append_header((
                     "Set-Cookie",
                     format!(
-                        "{}={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400",
+                        "{}={tok}; Path=/; HttpOnly; SameSite=Strict{secure_attr}; Max-Age=86400",
                         crate::auth::middleware::SESSION_COOKIE_NAME
                     ),
                 ));
@@ -3374,7 +3582,9 @@ pub async fn forward_pgadmin_http_stream(
             {
                 builder.append_header((
                     "Set-Cookie",
-                    format!("fp_pgadmin_sso={tok}; Path=/pgadmin; HttpOnly; SameSite=Lax; Max-Age=86400"),
+                    format!(
+                        "fp_pgadmin_sso={tok}; Path=/pgadmin; HttpOnly; SameSite=Strict{secure_attr}; Max-Age=86400"
+                    ),
                 ));
             }
         }
@@ -3458,7 +3668,6 @@ pub async fn forward_pgadmin_http_stream(
 }
 
 fn return_prefixed_pgadmin_location(stripped: &str) -> &str {
-    // Static / root-relative paths emitted without SCRIPT_NAME (defensive fallback)
     if stripped == "/browser/" || stripped == "/login" {
         if stripped == "/browser/" {
             "/pgadmin/browser/"
@@ -3471,15 +3680,39 @@ fn return_prefixed_pgadmin_location(stripped: &str) -> &str {
 }
 
 /// Reverse-proxies `/pgadmin/*` to the local `ferrous-pgadmin.service` worker (`127.0.0.1:18890`),
-/// enforcing FerrousPanel session SSO, automatically repairing broken/outdated `pgadmin4` venvs,
-/// and keeping PostgreSQL databases synchronized 2-way with `FPSql & Database` without blocking assets.
+/// strictly enforcing FerrousPanel cryptographic session authentication BEFORE starting/proxying
+/// any upstream service, and keeping PostgreSQL databases synchronized 2-way with `FPSql & Database`.
 pub async fn serve_official_pgadmin(
     req: HttpRequest,
     body: web::Bytes,
     state: web::Data<AppState>,
 ) -> HttpResponse {
-    // Auto-heal existing installations (e.g. upgrading from broken PyPI pgadmin4 9.19 missing
-    // static/js/generated/* bundles or older v1/v2 config_local.py) automatically!
+    let method = req.method().as_str().to_string();
+    let path = req.uri().path().to_string();
+
+    if !is_pma_client_ip_allowed(&req, &state) {
+        return HttpResponse::Forbidden()
+            .content_type("text/plain; charset=utf-8")
+            .body("Access denied by database IP allowlist");
+    }
+
+    let ver = detect_installed_pgadmin_version();
+    let (sso_authorized, verified_token) = verify_panel_session_for_pgadmin(&req, &state);
+    if !sso_authorized {
+        if req.method() == actix_web::http::Method::GET && path == "/pgadmin/" {
+            let pga_installed = Path::new("/var/lib/pgadmin/venv/bin/gunicorn").is_file();
+            return HttpResponse::Ok()
+                .content_type("text/html; charset=utf-8")
+                .insert_header(("Cache-Control", "no-store"))
+                .body(render_official_pgadmin_launcher_html(&ver, pga_installed));
+        }
+        return HttpResponse::Unauthorized()
+            .content_type("text/plain; charset=utf-8")
+            .insert_header(("Cache-Control", "no-store"))
+            .body("Authentication required to access pgAdmin 4");
+    }
+
+    // Only repair/start pgAdmin after admin authentication succeeds.
     if state.config.is_production()
         && Path::new("/var/lib/pgadmin/venv/bin/python3").is_file()
         && !is_pgadmin_installation_healthy()
@@ -3521,7 +3754,6 @@ pub async fn serve_official_pgadmin(
         }
     }
 
-    let ver = detect_installed_pgadmin_version();
     let Some(stream) = stream_opt else {
         return HttpResponse::Ok()
             .content_type("text/html; charset=utf-8")
@@ -3529,16 +3761,6 @@ pub async fn serve_official_pgadmin(
             .body(render_official_pgadmin_launcher_html(&ver, false));
     };
 
-    let (sso_authorized, verified_token) = verify_panel_session_for_pgadmin(&req, &state);
-    if !sso_authorized {
-        return HttpResponse::Ok()
-            .content_type("text/html; charset=utf-8")
-            .insert_header(("Cache-Control", "no-store"))
-            .body(render_official_pgadmin_launcher_html(&ver, true));
-    }
-
-    let method = req.method().as_str().to_string();
-    let path = req.uri().path().to_string();
     if state.config.is_production() && (path == "/pgadmin/" || path == "/pgadmin/browser/") {
         let now = current_epoch_secs();
         let prev_acct =
@@ -3546,8 +3768,12 @@ pub async fn serve_official_pgadmin(
         if now.saturating_sub(prev_acct) >= 60 {
             LAST_PGADMIN_ACCOUNT_SYNC_SECS
                 .store(now, std::sync::atomic::Ordering::Relaxed);
+            let service_user =
+                ensure_dedicated_service_user(state.webserver.executor().as_ref(), "ferrous-pgadmin")
+                    .await;
             let _ = crate::modules::databases::ensure_pgadmin_sso_postgres_account(
                 state.webserver.executor().as_ref(),
+                &service_user,
             )
             .await;
         }

@@ -343,6 +343,7 @@ pub async fn put_panel_admin(
             *guard = fresh_creds;
         }
     }
+    state.set_allowed_admin_ips(&admin.allowed_admin_ips);
 
     let (actor, ip) = actor_and_ip(&req);
     state.auth_store.append_audit_log(

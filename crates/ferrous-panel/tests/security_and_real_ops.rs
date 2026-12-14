@@ -1280,7 +1280,7 @@ fn fp_cli_update_subcommand_and_detached_updater_enforce_guards() -> Result<()> 
                 AllowedBinary::Journalctl,
             ],
             |bin, args, _, _| match bin {
-                AllowedBinary::Git if args.first().map(String::as_str) == Some("ls-remote") => {
+                AllowedBinary::Git if args.iter().any(|a| a == "ls-remote") => {
                     ok_out("2222222222222222222222222222222222222222\trefs/heads/main\n")
                 }
                 AllowedBinary::Systemctl => ok_out("inactive\n"),

@@ -5,28 +5,39 @@ export type ActixGatewaySubsystem =
   | 'SYSCTL'
   | 'SYSCALL';
 
+let inMemoryCsrfToken: string | null = null;
+
+export function setCsrfToken(token: string | null): void {
+  inMemoryCsrfToken = token && token.trim() ? token.trim() : null;
+}
+
+export function getCsrfToken(): string | null {
+  return inMemoryCsrfToken;
+}
+
 /**
- * Shared authenticated API fetch helper attaching the active administrator
- * Bearer session token, X-FP-Session header, and same-origin cookies.
+ * Shared authenticated API fetch helper using HttpOnly SameSite=Strict session
+ * cookies plus an in-memory per-session X-CSRF-Token header on state mutations.
  */
 export async function authenticatedFetch(
   input: RequestInfo | URL,
   init?: RequestInit
 ): Promise<Response> {
-  const sessionToken =
-    typeof window !== 'undefined'
-      ? window.localStorage.getItem('fp_admin_session_token')
-      : null;
+  const method = (init?.method || 'GET').toUpperCase();
+  const isStateChanging =
+    method === 'POST' ||
+    method === 'PUT' ||
+    method === 'PATCH' ||
+    method === 'DELETE';
 
-  const authHeaders: Record<string, string> = sessionToken
-    ? {
-        Authorization: `Bearer ${sessionToken}`,
-        'X-FP-Session': sessionToken
-      }
-    : {};
+  const csrfHeaders: Record<string, string> =
+    isStateChanging && inMemoryCsrfToken
+      ? { 'X-CSRF-Token': inMemoryCsrfToken }
+      : {};
 
   const mergedHeaders: Record<string, string> = {
-    ...authHeaders,
+    'X-Requested-With': 'FerrousPanel-UI',
+    ...csrfHeaders,
     ...(init?.headers ? (init.headers as Record<string, string>) : {})
   };
 

@@ -38,11 +38,14 @@ fi
 echo -e "${YELLOW}[*] Stopping services...${NC}"
 systemctl disable --now ferrous-panel.service 2>/dev/null || true
 systemctl disable --now ferrousx.service 2>/dev/null || true
+systemctl disable --now ferrous-phpmyadmin.service 2>/dev/null || true
 
 rm -f /etc/systemd/system/ferrous-panel.service
 rm -f /etc/systemd/system/ferrousx.service
+rm -f /etc/systemd/system/ferrous-phpmyadmin.service
 rm -f /etc/systemd/system/ferrous-certbot-renew.service
 rm -f /etc/systemd/system/ferrous-certbot-renew.timer
+rm -f /www/server/ferrous-pma-router.php /etc/ferrous-panel/pma-worker.env
 systemctl daemon-reload
 
 rm -f /usr/local/bin/ferrous-panel /usr/local/bin/ferrousx-bin /usr/local/bin/ferrousx-ctl /usr/local/bin/fp /usr/local/bin/ferrous /usr/local/bin/fx

@@ -5,7 +5,7 @@ use crate::ipc::{
     bind_secure_unix_listener, load_or_init_admin_token, run_admin_ipc_loop, BruteForceGuard,
     ReloadFn,
 };
-use crate::tls::{build_tls_server_config, DynamicSniResolver};
+use crate::tls::{build_tls_server_config_with_options, DynamicSniResolver};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
@@ -96,8 +96,14 @@ impl FerrousxServer {
         let brute_force_lockout_secs = initial.master.brute_force_lockout_secs;
 
         let sni_resolver = Arc::new(DynamicSniResolver::new(initial.sni_certs.clone()));
-        let tls_cfg = build_tls_server_config(Arc::clone(&sni_resolver))?;
+        let tls_cfg = build_tls_server_config_with_options(
+            Arc::clone(&sni_resolver),
+            initial.master.tls13_only,
+        )?;
         let tls_acceptor = TlsAcceptor::from(tls_cfg);
+        let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(
+            initial.master.max_connections.max(64),
+        ));
 
         let runtime = Arc::new(AppRuntime::new(initial));
 
@@ -112,12 +118,14 @@ impl FerrousxServer {
         tasks.push(tokio::spawn(run_http_accept_loop(
             http_listener,
             Arc::clone(&runtime),
+            Arc::clone(&conn_semaphore),
             shutdown_rx.clone(),
         )));
         tasks.push(tokio::spawn(run_https_accept_loop(
             https_listener,
             tls_acceptor,
             Arc::clone(&runtime),
+            conn_semaphore,
             shutdown_rx.clone(),
         )));
 
@@ -248,6 +256,7 @@ impl Drop for ActiveConnGuard {
 async fn run_http_accept_loop(
     listener: TcpListener,
     runtime: Arc<AppRuntime>,
+    conn_limit: Arc<tokio::sync::Semaphore>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     loop {
@@ -261,9 +270,15 @@ async fn run_http_accept_loop(
                 let Ok((stream, peer_addr)) = accept_res else {
                     continue;
                 };
+                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                    drop(stream);
+                    tracing::warn!(peer = %peer_addr, "HTTP connection rejected: max_connections limit reached");
+                    continue;
+                };
                 let _ = stream.set_nodelay(true);
                 let rt = Arc::clone(&runtime);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let _conn = ActiveConnGuard::new(Arc::clone(&rt));
                     serve_plain_connection(stream, peer_addr, rt).await;
                 });
@@ -276,6 +291,7 @@ async fn run_https_accept_loop(
     listener: TcpListener,
     tls_acceptor: TlsAcceptor,
     runtime: Arc<AppRuntime>,
+    conn_limit: Arc<tokio::sync::Semaphore>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     loop {
@@ -289,10 +305,16 @@ async fn run_https_accept_loop(
                 let Ok((stream, peer_addr)) = accept_res else {
                     continue;
                 };
+                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                    drop(stream);
+                    tracing::warn!(peer = %peer_addr, "HTTPS connection rejected: max_connections limit reached");
+                    continue;
+                };
                 let _ = stream.set_nodelay(true);
                 let acceptor = tls_acceptor.clone();
                 let rt = Arc::clone(&runtime);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let _conn = ActiveConnGuard::new(Arc::clone(&rt));
                     serve_tls_connection(stream, peer_addr, acceptor, rt).await;
                 });
@@ -318,7 +340,12 @@ fn build_conn_builder(runtime: &AppRuntime) -> auto::Builder<TokioExecutor> {
         .timer(TokioTimer::new())
         .header_read_timeout(header_timeout)
         .max_buf_size(max_buf);
-    builder.http2().timer(TokioTimer::new());
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .max_concurrent_streams(128)
+        .max_header_list_size(65_536)
+        .max_pending_accept_reset_streams(Some(32));
     builder
 }
 

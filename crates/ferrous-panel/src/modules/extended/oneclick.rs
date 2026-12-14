@@ -561,30 +561,8 @@ fn validate_external_source_url(raw: &str) -> Result<String, PanelError> {
                 .to_string(),
         ));
     }
-    let after_scheme = &trimmed["https://".len()..];
-    let host_port = after_scheme.split('/').next().unwrap_or("");
-    let host = host_port
-        .split('@')
-        .next_back()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if host.is_empty()
-        || host == "localhost"
-        || host.starts_with("127.")
-        || host.starts_with("10.")
-        || host.starts_with("192.168.")
-        || host.starts_with("169.254.")
-        || host == "[::1]"
-        || host == "::1"
-    {
-        return Err(PanelError::Forbidden(
-            "Không được phép tải tài nguyên từ địa chỉ nội bộ (SSRF protection).".to_string(),
-        ));
-    }
-    Ok(trimmed.to_string())
+    let validated = crate::modules::files::parse_and_validate_remote_url(trimmed)?;
+    Ok(validated.url)
 }
 
 async fn download_and_extract_external_archive(
@@ -596,8 +574,17 @@ async fn download_and_extract_external_archive(
     auto_install: bool,
     logs: &mut Vec<String>,
 ) -> Result<(), PanelError> {
+    use std::os::unix::fs::PermissionsExt as _;
+
     ensure_apt_tool(executor, apt, AllowedBinary::Curl, "curl", auto_install, logs).await?;
-    let lower = url.to_ascii_lowercase();
+    let (parsed, resolve_pin) = crate::modules::files::resolve_verified_ssrf_pin(url).await?;
+    if !parsed.url.starts_with("https://") {
+        return Err(PanelError::Forbidden(
+            "Chỉ cho phép tải gói tài nguyên bên ngoài qua HTTPS.".to_string(),
+        ));
+    }
+
+    let lower = parsed.url.to_ascii_lowercase();
     let is_zip = lower.ends_with(".zip");
     if is_zip {
         ensure_apt_tool(executor, apt, AllowedBinary::Unzip, "unzip", auto_install, logs).await?;
@@ -607,32 +594,43 @@ async fn download_and_extract_external_archive(
 
     let tmp_dir = data_dir.join("tmp");
     std::fs::create_dir_all(&tmp_dir)?;
+    let _ = std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o700));
     let suffix = generate_secure_token(12, b"abcdefghijklmnopqrstuvwxyz0123456789")?;
-    let ext = if is_zip { "zip" } else { "tar.gz" };
-    let archive_path = tmp_dir.join(format!("ext-src-{suffix}.{ext}"));
+    let ext = if is_zip {
+        "zip"
+    } else if lower.ends_with(".tar.zst") {
+        "tar.zst"
+    } else {
+        "tar.gz"
+    };
+    let archive_name = format!("ext-src-{suffix}.{ext}");
+    let archive_path = tmp_dir.join(&archive_name);
     let archive_str = archive_path.display().to_string();
 
     let dl = executor
         .run(
             AllowedBinary::Curl,
             &[
-                "-fsSL",
+                "-fsS",
+                "--max-redirs",
+                "0",
                 "--connect-timeout",
                 "12",
                 "--max-time",
                 "60",
                 "--proto",
                 "=https",
+                "--proto-redir",
+                "=https",
                 "--tlsv1.2",
-                "--retry",
-                "3",
-                "--retry-delay",
-                "2",
+                "--resolve",
+                &resolve_pin,
                 "--max-filesize",
                 "209715200",
                 "-o",
                 &archive_str,
-                url,
+                "--",
+                &parsed.url,
             ],
             WP_DOWNLOAD_TIMEOUT,
         )
@@ -652,36 +650,19 @@ async fn download_and_extract_external_archive(
         )));
     }
 
-    let dest_str = site_dir.display().to_string();
-    let extract_res = if is_zip {
-        executor
-            .run(
-                AllowedBinary::Unzip,
-                &["-qo", &archive_str, "-d", &dest_str],
-                WP_DOWNLOAD_TIMEOUT,
-            )
-            .await
-    } else {
-        executor
-            .run(
-                AllowedBinary::Tar,
-                &["-xzf", &archive_str, "-C", &dest_str],
-                WP_DOWNLOAD_TIMEOUT,
-            )
-            .await
-    };
+    let extract_res = crate::modules::files::extract_archive_file_to_dir(
+        &archive_path,
+        &archive_name,
+        site_dir,
+        executor,
+    )
+    .await;
     let _ = std::fs::remove_file(&archive_path);
-    let out = extract_res?;
-    if !out.success {
-        return Err(PanelError::CommandFailed {
-            binary: if is_zip { "unzip" } else { "tar" },
-            exit_code: out.exit_code,
-            stderr: format!("Giải nén gói tài nguyên thất bại: {}", out.stderr.trim()),
-        });
-    }
+    extract_res?;
     logs.push(format!(
-        "[{}] [external-source] Đã tải và giải nén tài nguyên từ {url}.",
-        Utc::now().to_rfc3339()
+        "[{}] [external-source] Đã tải và giải nén tài nguyên từ {}.",
+        Utc::now().to_rfc3339(),
+        parsed.url
     ));
     Ok(())
 }

@@ -496,6 +496,37 @@ pub async fn deploy_wasi_worker(
     } else {
         validate_edge_slug(wasi_target, "WASI target", 48)?
     };
+    if !rust_source_snippet.trim().is_empty() {
+        let unsafe_compiler_enabled = std::env::var("FERROUS_ENABLE_UNSAFE_COMPILER")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+            .unwrap_or(false);
+        if !unsafe_compiler_enabled {
+            return Err(PanelError::NotImplemented(
+                "Chưa triển khai sandbox biên dịch an toàn; biên dịch mã Rust tự do từ API đã bị vô hiệu hoá mặc định",
+            ));
+        }
+        let lower_src = rust_source_snippet.to_ascii_lowercase();
+        for blocked in [
+            "include_bytes!",
+            "include_str!",
+            "env!",
+            "option_env!",
+            "proc_macro",
+            "unsafe",
+            "std::process",
+            "std::fs",
+            "std::net",
+            "std::os",
+            "libc::",
+        ] {
+            if lower_src.contains(blocked) {
+                return Err(PanelError::Forbidden(format!(
+                    "WASI source snippet contains forbidden macro or host API '{blocked}'"
+                )));
+            }
+        }
+    }
+
     if is_production_vps(config) && !executor.is_binary_available(AllowedBinary::Rustc) {
         return Err(PanelError::Conflict(
             "thiếu rustc để biên dịch WASI worker (gợi ý: curl https://sh.rustup.rs -sSf | sh && rustup target add wasm32-wasip2)".to_string(),
@@ -625,8 +656,19 @@ pub async fn invoke_wasi_worker(
         && executor.is_binary_available(AllowedBinary::Wasmtime)
     {
         let wasm_str = wasm_path.to_string_lossy().to_string();
+        let bounded_fuel = worker.fuel_limit.clamp(10_000, 10_000_000);
+        let bounded_mem_bytes = worker
+            .memory_limit_kb
+            .clamp(1024, 65_536)
+            .saturating_mul(1024);
+        let fuel_flag = format!("fuel={bounded_fuel}");
+        let mem_flag = format!("max-memory-size={bounded_mem_bytes}");
         let out = executor
-            .run(AllowedBinary::Wasmtime, &["--", &wasm_str], CMD_TIMEOUT)
+            .run(
+                AllowedBinary::Wasmtime,
+                &["run", "-W", &fuel_flag, "-W", &mem_flag, "--", &wasm_str],
+                Duration::from_secs(10),
+            )
             .await?;
         if out.success {
             ("wasmtime-real", 200u16, out.stdout.trim().to_string())

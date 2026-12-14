@@ -17,7 +17,11 @@ import { PanelLanguage } from '../../i18n';
 import { FerrousLogo } from '../../components/FerrousLogo';
 
 interface LoginViewProps {
-  onLoginSuccess: (token: string, user: { username: string }) => void;
+  onLoginSuccess: (
+    token: string,
+    user: { username: string },
+    csrfToken?: string
+  ) => void;
   panelAdminConfig?: PanelAdminAccount | null;
   serverHost?: string;
   isDark: boolean;
@@ -103,7 +107,11 @@ export const LoginView: React.FC<LoginViewProps> = ({
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'FerrousPanel-UI'
+        },
         body: JSON.stringify({
           username: username.trim(),
           password: password.trim(),
@@ -128,7 +136,12 @@ export const LoginView: React.FC<LoginViewProps> = ({
         return;
       }
 
-      onLoginSuccess(data.token as string, data.user as { username: string });
+      setPassword('');
+      onLoginSuccess(
+        '',
+        data.user as { username: string },
+        typeof data.csrfToken === 'string' ? data.csrfToken : ''
+      );
     } catch {
       setErrorMessage(
         isEn

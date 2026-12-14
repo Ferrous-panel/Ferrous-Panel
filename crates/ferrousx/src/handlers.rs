@@ -280,17 +280,24 @@ pub async fn dispatch_request(
     }
 
     // 2. HTTPS redirection (explicit handler OR [ssl] redirect_https = true).
-    // Skip redirect when an edge proxy (e.g. Cloudflare Flexible SSL / TLS LB) already terminated HTTPS.
-    let edge_already_https = req
-        .headers()
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("https"))
-        || req
+    // Skip redirect only when a trusted edge proxy already terminated HTTPS.
+    let trusted_edge = bundle.master.is_trusted_proxy(peer_addr.ip());
+    let edge_already_https = trusted_edge
+        && (req
             .headers()
-            .get("cf-visitor")
+            .get("x-forwarded-proto")
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|s| s.to_ascii_lowercase().contains("\"https\""));
+            .is_some_and(|s| {
+                s.split(',')
+                    .next()
+                    .map(str::trim)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("https"))
+            })
+            || req
+                .headers()
+                .get("cf-visitor")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.to_ascii_lowercase().contains("\"https\"")));
     if !is_tls && !edge_already_https {
         let redirect_code = match &site.handler {
             SiteHandler::RedirectHttps { status_code } => Some(*status_code),
@@ -1362,7 +1369,13 @@ async fn handle_reverse_proxy(
     }
 
     if forwarded_headers {
-        apply_forwarded_headers(&mut parts.headers, peer_addr, is_tls, host);
+        apply_forwarded_headers(
+            &mut parts.headers,
+            peer_addr,
+            is_tls,
+            host,
+            bundle.master.is_trusted_proxy(peer_addr.ip()),
+        );
     }
 
     let cookie_parts: Vec<String> = parts
@@ -1472,7 +1485,13 @@ async fn handle_websocket_upgrade(
         return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal Error", server_tokens);
     };
     if forwarded_headers {
-        apply_forwarded_headers(up_req.headers_mut(), peer_addr, is_tls, host);
+        apply_forwarded_headers(
+            up_req.headers_mut(),
+            peer_addr,
+            is_tls,
+            host,
+            bundle.master.is_trusted_proxy(peer_addr.ip()),
+        );
     }
 
     let up_res = match tokio::time::timeout(
@@ -1647,6 +1666,18 @@ async fn handle_php_fpm(
         (idx_path, format!("/{default_index}"))
     };
 
+    let (canon_root, canon_script) = match (
+        tokio::fs::canonicalize(&site.root).await,
+        tokio::fs::canonicalize(&script_path).await,
+    ) {
+        (Ok(root_canon), Ok(script_canon)) if script_canon.starts_with(&root_canon) => {
+            (root_canon, script_canon)
+        }
+        _ => {
+            return text_response(StatusCode::FORBIDDEN, "Forbidden", server_tokens);
+        }
+    };
+
     let (parts, incoming) = req.into_parts();
     let collected = match Limited::new(incoming, bundle.master.max_body_bytes)
         .collect()
@@ -1689,8 +1720,8 @@ async fn handle_php_fpm(
         .unwrap_or("/")
         .to_string();
     let query_string = parts.uri.query().unwrap_or("").to_string();
-    let script_filename = script_path.to_string_lossy().to_string();
-    let doc_root = site.root.to_string_lossy().to_string();
+    let script_filename = canon_script.to_string_lossy().to_string();
+    let doc_root = canon_root.to_string_lossy().to_string();
     let content_type = parts
         .headers
         .get(header::CONTENT_TYPE)
@@ -1721,6 +1752,7 @@ async fn handle_php_fpm(
 
     params.insert(Cow::Borrowed("QUERY_STRING"), Cow::Owned(query_string));
     params.insert(Cow::Borrowed("DOCUMENT_ROOT"), Cow::Owned(doc_root));
+    params.insert(Cow::Borrowed("PATH_INFO"), Cow::Borrowed(""));
     params.insert(Cow::Borrowed("REDIRECT_STATUS"), Cow::Borrowed("200"));
     params.insert(Cow::Borrowed("GATEWAY_INTERFACE"), Cow::Borrowed("CGI/1.1"));
     params.insert(
@@ -1741,7 +1773,27 @@ async fn handle_php_fpm(
 
     let mut has_http_host = false;
     for (name, value) in &parts.headers {
+        let hdr_lower = name.as_str().to_ascii_lowercase();
+        if hdr_lower == "proxy"
+            || matches!(
+                hdr_lower.as_str(),
+                "connection"
+                    | "keep-alive"
+                    | "proxy-authenticate"
+                    | "proxy-authorization"
+                    | "te"
+                    | "trailer"
+                    | "transfer-encoding"
+                    | "upgrade"
+            )
+            || hdr_lower.contains(['\r', '\n', '\0'])
+        {
+            continue;
+        }
         if let Ok(val_str) = value.to_str() {
+            if val_str.contains(['\r', '\n', '\0']) {
+                continue;
+            }
             if name == header::HOST {
                 has_http_host = true;
             }
@@ -1752,7 +1804,7 @@ async fn handle_php_fpm(
             params.insert(Cow::Owned(fcgi_key), Cow::Owned(val_str.to_string()));
         }
     }
-    if !has_http_host && !host.is_empty() {
+    if !has_http_host && !host.is_empty() && !host.contains(['\r', '\n', '\0']) {
         params.insert(Cow::Borrowed("HTTP_HOST"), Cow::Owned(host.to_string()));
     }
 
@@ -1860,6 +1912,7 @@ fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
     const HOP_HEADERS: &[&str] = &[
         "connection",
         "keep-alive",
+        "proxy",
         "proxy-authenticate",
         "proxy-authorization",
         "te",
@@ -1891,38 +1944,49 @@ fn apply_forwarded_headers(
     peer_addr: SocketAddr,
     is_tls: bool,
     host: &str,
+    trusted_proxy: bool,
 ) {
     let ip_str = peer_addr.ip().to_string();
     if let Ok(val) = HeaderValue::from_str(&ip_str) {
-        headers.insert(HeaderName::from_static("x-real-ip"), val.clone());
-        let existing = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let combined = match existing {
-            Some(prev) => format!("{prev}, {ip_str}"),
-            None => ip_str,
-        };
-        if let Ok(xff) = HeaderValue::from_str(&combined) {
-            headers.insert(HeaderName::from_static("x-forwarded-for"), xff);
+        if trusted_proxy {
+            let real_ip = headers.get("x-real-ip").cloned().unwrap_or(val);
+            headers.insert(HeaderName::from_static("x-real-ip"), real_ip);
+            let existing = headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains(['\r', '\n', '\0']));
+            let combined = match existing {
+                Some(prev) => format!("{prev}, {ip_str}"),
+                None => ip_str,
+            };
+            if let Ok(xff) = HeaderValue::from_str(&combined) {
+                headers.insert(HeaderName::from_static("x-forwarded-for"), xff);
+            }
+        } else {
+            headers.insert(HeaderName::from_static("x-real-ip"), val.clone());
+            headers.insert(HeaderName::from_static("x-forwarded-for"), val);
         }
     }
     let proto = if is_tls { "https" } else { "http" };
-    headers.insert(
-        HeaderName::from_static("x-forwarded-proto"),
-        HeaderValue::from_static(proto),
-    );
-    if !host.is_empty() {
+    if !trusted_proxy || !headers.contains_key("x-forwarded-proto") {
+        headers.insert(
+            HeaderName::from_static("x-forwarded-proto"),
+            HeaderValue::from_static(proto),
+        );
+    }
+    if !host.is_empty() && !host.contains(['\r', '\n', '\0']) {
         if let Ok(xfh) = HeaderValue::from_str(host) {
             headers.insert(HeaderName::from_static("x-forwarded-host"), xfh);
         }
     }
     let port = if is_tls { "443" } else { "80" };
-    headers.insert(
-        HeaderName::from_static("x-forwarded-port"),
-        HeaderValue::from_static(port),
-    );
+    if !trusted_proxy || !headers.contains_key("x-forwarded-port") {
+        headers.insert(
+            HeaderName::from_static("x-forwarded-port"),
+            HeaderValue::from_static(port),
+        );
+    }
 }
 
 #[must_use]

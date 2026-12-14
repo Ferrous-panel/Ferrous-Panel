@@ -69,6 +69,19 @@ shift 2 ;;
 *) RELEASE_TAG="$1"; shift ;;
 esac
 done
+case "${REPO_SLUG}" in
+Ferrous-panel/Ferrous-Panel) ;;
+*) echo -e "${RED}[ERROR] Untrusted FERROUS_REPO '${REPO_SLUG}' rejected.${NC}" >&2; exit 1 ;;
+esac
+case "${FERROUSX_REPO}" in
+Ferrous-panel/FerrousX) ;;
+*) echo -e "${RED}[ERROR] Untrusted FERROUSX_REPO '${FERROUSX_REPO}' rejected.${NC}" >&2; exit 1 ;;
+esac
+for _br in "${GIT_BRANCH}" "${FERROUSX_BRANCH}"; do
+if ! [[ "${_br}" =~ ^[A-Za-z0-9._/-]{1,64}$ ]] || [[ "${_br}" == -* ]] || [[ "${_br}" == *".."* ]]; then
+echo -e "${RED}[ERROR] Invalid Git branch name '${_br}'.${NC}" >&2; exit 1
+fi
+done
 if [ "$CHECK_ONLY" = false ] && command -v flock >/dev/null 2>&1; then
 mkdir -p /run
 exec 9>/run/ferrous-update.lock
@@ -306,38 +319,53 @@ fi
 done
 fi
 if [ -f "${pma_dir}/index.php" ] && [ -n "$php_bin" ]; then
-local sso_file="/var/lib/phpmyadmin/myphpadmin.sso.key" legacy_sso_file="/etc/ferrous-panel/myphpadmin.sso.key"
-mkdir -p /var/lib/phpmyadmin /etc/ferrous-panel
-chmod 0755 /var/lib/phpmyadmin 2>/dev/null || true
+local sso_file="/etc/ferrous-panel/myphpadmin.sso.key" legacy_sso_file="/var/lib/phpmyadmin/myphpadmin.sso.key" worker_env_file="/etc/ferrous-panel/pma-worker.env"
+id -u ferrous-pma >/dev/null 2>&1 || useradd --system --home-dir /var/lib/ferrous-pma --shell /usr/sbin/nologin --no-create-home ferrous-pma 2>/dev/null || true
+mkdir -p /etc/ferrous-panel /var/lib/ferrous-pma "${pma_tmp}"
+chmod 0700 /etc/ferrous-panel 2>/dev/null || true
+chown root:ferrous-pma /var/lib/ferrous-pma 2>/dev/null || true
+chmod 0750 /var/lib/ferrous-pma 2>/dev/null || true
 if [ ! -s "${sso_file}" ]; then
 if [ -s "${legacy_sso_file}" ]; then cp -f "${legacy_sso_file}" "${sso_file}"
-else openssl rand -hex 16 2>/dev/null > "${sso_file}" || printf 'FerrousMyphpadminSsoSecretKey32x' > "${sso_file}"; fi
+else
+local gen_sso; gen_sso="$(openssl rand -hex 24 2>/dev/null || true)"
+if [ -z "${gen_sso}" ]; then echo -e "${RED}[ERROR] openssl failed to generate CSPRNG myphpadmin SSO secret.${NC}" >&2; return 1; fi
+(umask 077 && printf '%s\n' "${gen_sso}" > "${sso_file}")
 fi
-cp -f "${sso_file}" "${legacy_sso_file}" 2>/dev/null || true
-chown root:www-data "${sso_file}" 2>/dev/null || true
-chmod 0640 "${sso_file}" 2>/dev/null || true
-chmod 0600 "${legacy_sso_file}" 2>/dev/null || true
+fi
+rm -f "${legacy_sso_file}" 2>/dev/null || true
+chown root:root "${sso_file}" 2>/dev/null || true
+chmod 0600 "${sso_file}" 2>/dev/null || true
+local proxy_token=""
+[ -f "${worker_env_file}" ] && proxy_token="$(awk -F= '/^FERROUS_PMA_PROXY_TOKEN=/{print $2; exit}' "${worker_env_file}" | tr -d '[:space:]' || true)"
+if [ -z "${proxy_token}" ]; then
+proxy_token="$(openssl rand -hex 32 2>/dev/null || true)"
+if [ -z "${proxy_token}" ]; then echo -e "${RED}[ERROR] openssl failed to generate CSPRNG PMA proxy token.${NC}" >&2; return 1; fi
+(umask 077 && printf 'FERROUS_PMA_PROXY_TOKEN=%s\n' "${proxy_token}" > "${worker_env_file}")
+fi
+chown root:ferrous-pma "${worker_env_file}" 2>/dev/null || true
+chmod 0640 "${worker_env_file}" 2>/dev/null || true
 local sso_pw
 sso_pw="$(tr -d '[:space:]' < "${sso_file}" 2>/dev/null || true)"
 if [ -n "${sso_pw}" ] && command -v mysql >/dev/null 2>&1; then
-mysql --batch --raw -e "CREATE DATABASE IF NOT EXISTS phpmyadmin CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; CREATE USER IF NOT EXISTS 'fp_myphpadmin'@'localhost' IDENTIFIED BY '${sso_pw}'; CREATE USER IF NOT EXISTS 'fp_myphpadmin'@'127.0.0.1' IDENTIFIED BY '${sso_pw}'; ALTER USER 'fp_myphpadmin'@'localhost' IDENTIFIED BY '${sso_pw}'; ALTER USER 'fp_myphpadmin'@'127.0.0.1' IDENTIFIED BY '${sso_pw}'; GRANT ALL PRIVILEGES ON *.* TO 'fp_myphpadmin'@'localhost' WITH GRANT OPTION; GRANT ALL PRIVILEGES ON *.* TO 'fp_myphpadmin'@'127.0.0.1' WITH GRANT OPTION; FLUSH PRIVILEGES;" >/dev/null 2>&1 || true
+mysql --batch --raw -e "CREATE DATABASE IF NOT EXISTS phpmyadmin CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; CREATE USER IF NOT EXISTS 'fp_myphpadmin'@'localhost' IDENTIFIED BY '${sso_pw}'; CREATE USER IF NOT EXISTS 'fp_myphpadmin'@'127.0.0.1' IDENTIFIED BY '${sso_pw}'; ALTER USER 'fp_myphpadmin'@'localhost' IDENTIFIED BY '${sso_pw}'; ALTER USER 'fp_myphpadmin'@'127.0.0.1' IDENTIFIED BY '${sso_pw}'; GRANT ALL PRIVILEGES ON *.* TO 'fp_myphpadmin'@'localhost'; GRANT ALL PRIVILEGES ON *.* TO 'fp_myphpadmin'@'127.0.0.1'; REVOKE GRANT OPTION ON *.* FROM 'fp_myphpadmin'@'localhost'; REVOKE GRANT OPTION ON *.* FROM 'fp_myphpadmin'@'127.0.0.1'; FLUSH PRIVILEGES;" >/dev/null 2>&1 || true
 [ -f "${pma_dir}/sql/create_tables.sql" ] && mysql phpmyadmin < "${pma_dir}/sql/create_tables.sql" >/dev/null 2>&1 || true
 fi
-if [ ! -f "${pma_dir}/config.inc.php" ] || ! grep -q "PmaNoRelation_DisableWarning" "${pma_dir}/config.inc.php" 2>/dev/null; then
+if [ ! -f "${pma_dir}/config.inc.php" ] || ! grep -q "PmaNoRelation_DisableWarning" "${pma_dir}/config.inc.php" 2>/dev/null || ! grep -q "FERROUS_PMA_PROXY_TOKEN" "${pma_dir}/config.inc.php" 2>/dev/null; then
 local bf_secret
-bf_secret="$(openssl rand -hex 16 2>/dev/null || echo 'FerrousPanelOfficialPmaSecretKey')"
+bf_secret="$(openssl rand -hex 16 2>/dev/null || true)"
+if [ -z "${bf_secret}" ]; then echo -e "${RED}[ERROR] openssl failed to generate CSPRNG blowfish_secret.${NC}" >&2; return 1; fi
 cat > "${pma_dir}/config.inc.php" <<EOF_PMA_CFG
 <?php
 declare(strict_types=1);
 \$cfg['blowfish_secret'] = '${bf_secret}';
-\$ferrousSsoFile = '${sso_file}';
-\$ferrousSsoLegacyFile = '${legacy_sso_file}';
-\$ferrousSsoActive = !empty(\$_SERVER['HTTP_X_FERROUS_PMA_AUTH']) && \$_SERVER['HTTP_X_FERROUS_PMA_AUTH'] === '1';
+\$ferrousExpectedProxyToken = trim((string) (getenv('FERROUS_PMA_PROXY_TOKEN') ?: ''));
+\$ferrousProvidedProxyToken = trim((string) (\$_SERVER['HTTP_X_FERROUS_PMA_PROXY_TOKEN'] ?? ''));
+\$ferrousTrustedProxy = ((\$_SERVER['REMOTE_ADDR'] ?? '') === '127.0.0.1') && \$ferrousExpectedProxyToken !== '' && \$ferrousProvidedProxyToken !== '' && hash_equals(\$ferrousExpectedProxyToken, \$ferrousProvidedProxyToken);
+\$ferrousSsoActive = \$ferrousTrustedProxy && !empty(\$_SERVER['HTTP_X_FERROUS_PMA_AUTH']) && \$_SERVER['HTTP_X_FERROUS_PMA_AUTH'] === '1';
 \$ferrousSsoPass = '';
-if (\$ferrousSsoActive) {
-  if (!empty(\$_SERVER['HTTP_X_FERROUS_PMA_PASS'])) \$ferrousSsoPass = trim((string) \$_SERVER['HTTP_X_FERROUS_PMA_PASS']);
-  elseif (is_readable(\$ferrousSsoFile)) \$ferrousSsoPass = trim((string) @file_get_contents(\$ferrousSsoFile));
-  elseif (is_readable(\$ferrousSsoLegacyFile)) \$ferrousSsoPass = trim((string) @file_get_contents(\$ferrousSsoLegacyFile));
+if (\$ferrousSsoActive && !empty(\$_SERVER['HTTP_X_FERROUS_PMA_PASS'])) {
+  \$ferrousSsoPass = trim((string) \$_SERVER['HTTP_X_FERROUS_PMA_PASS']);
 }
 for (\$i = 1; \$i <= 2; \$i++) {
   \$cfg['Servers'][\$i]['verbose'] = \$i === 1 ? 'FPSql & Database — MariaDB / MySQL (Socket)' : '127.0.0.1:3306 (TCP)';
@@ -367,12 +395,18 @@ for (\$i = 1; \$i <= 2; \$i++) {
 \$cfg['ExecTimeLimit'] = 300;
 \$cfg['SendErrorReports'] = 'never';
 EOF_PMA_CFG
+chown root:ferrous-pma "${pma_dir}/config.inc.php" 2>/dev/null || true
 chmod 0640 "${pma_dir}/config.inc.php"
 fi
 cat > "${pma_router}" <<'EOF_PMA_ROUTER'
 <?php
-if (!empty($_SERVER['HTTP_X_FORWARDED_HOST'])) $_SERVER['HTTP_HOST'] = $_SERVER['HTTP_X_FORWARDED_HOST'];
-if (!empty($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower($_SERVER['HTTP_X_FORWARDED_PROTO']) === 'https') { $_SERVER['HTTPS'] = 'on'; $_SERVER['SERVER_PORT'] = '443'; }
+$expectedProxyToken = trim((string) (getenv('FERROUS_PMA_PROXY_TOKEN') ?: ''));
+$providedProxyToken = trim((string) ($_SERVER['HTTP_X_FERROUS_PMA_PROXY_TOKEN'] ?? ''));
+if (($_SERVER['REMOTE_ADDR'] ?? '') !== '127.0.0.1' || $expectedProxyToken === '' || $providedProxyToken === '' || !hash_equals($expectedProxyToken, $providedProxyToken)) {
+  http_response_code(403); exit('Forbidden: untrusted internal proxy request');
+}
+if (!empty($_SERVER['HTTP_X_FORWARDED_HOST']) && preg_match('/^[A-Za-z0-9._:-]{1,255}$/', (string) $_SERVER['HTTP_X_FORWARDED_HOST'])) $_SERVER['HTTP_HOST'] = $_SERVER['HTTP_X_FORWARDED_HOST'];
+if (!empty($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower((string) $_SERVER['HTTP_X_FORWARDED_PROTO']) === 'https') { $_SERVER['HTTPS'] = 'on'; $_SERVER['SERVER_PORT'] = '443'; }
 if (!empty($_SERVER['HTTP_HOST']) && strpos($_SERVER['HTTP_HOST'], ':') !== false) { [$hN, $hP] = explode(':', $_SERVER['HTTP_HOST'], 2); if ($hN !== '') $_SERVER['SERVER_NAME'] = $hN; if (ctype_digit($hP)) $_SERVER['SERVER_PORT'] = $hP; }
 $uri = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/';
 if ($uri === '/phpmyadmin') { header('Location: /phpmyadmin/', true, 302); exit; }
@@ -400,24 +434,35 @@ $_SERVER['SCRIPT_NAME'] = '/phpmyadmin' . $rel;
 $_SERVER['PHP_SELF'] = '/phpmyadmin' . $rel;
 require $real;
 EOF_PMA_ROUTER
-chmod 0644 "${pma_router}"
-chmod 0755 "${pma_dir}" 2>/dev/null || true
-chown -R www-data:www-data "${pma_dir}" "${pma_tmp}" 2>/dev/null || true
+chown root:ferrous-pma "${pma_router}" 2>/dev/null || true
+chmod 0640 "${pma_router}"
+chown -R root:ferrous-pma "${pma_dir}" 2>/dev/null || true
+chmod 0750 "${pma_dir}" 2>/dev/null || true
+chown -R ferrous-pma:ferrous-pma "${pma_tmp}" 2>/dev/null || true
+chmod 0750 "${pma_tmp}" 2>/dev/null || true
 cat > /etc/systemd/system/ferrous-phpmyadmin.service <<EOF_PMA_UNIT
 [Unit]
 Description=FerrousPanel Myphpadmin Worker (127.0.0.1:${pma_port})
 After=network.target mariadb.service mysql.service
 [Service]
 Type=simple
-User=www-data
-Group=www-data
+User=ferrous-pma
+Group=ferrous-pma
 WorkingDirectory=${pma_dir}
 Environment=PHP_CLI_SERVER_WORKERS=4
+EnvironmentFile=/etc/ferrous-panel/pma-worker.env
 ExecStart=${php_bin} -S 127.0.0.1:${pma_port} -d upload_max_filesize=128M -d post_max_size=128M -d memory_limit=256M -d max_execution_time=300 -t /www/server ${pma_router}
 Restart=always
 RestartSec=2
 NoNewPrivileges=true
 PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=${pma_tmp} /var/lib/ferrous-pma /run/mysqld
+ProtectHome=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=true
+LockPersonality=true
 [Install]
 WantedBy=multi-user.target
 EOF_PMA_UNIT
@@ -507,6 +552,12 @@ TimeoutStopSec=15
 LimitNOFILE=65535
 NoNewPrivileges=true
 PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectHome=true
+RestrictSUIDSGID=true
+LockPersonality=true
 [Install]
 WantedBy=multi-user.target
 EOF_FX_SVC
@@ -570,7 +621,7 @@ fi
 local cli_rs="${fx_dir}/crates/ferrousx-bin/src/cli.rs"
 [ -f "${cli_rs}" ] && sed -i "s|<Server-IP>|${ACTIVE_PANEL_DOMAIN:-${VPS_PUBLIC_IP}}|g" "${cli_rs}"
 if [ -f "${fx_dir}/crates/ferrousx-bin/src/main.rs" ]; then
-sed -i 's/if meta\.file_type()\.is_symlink() {/if false \&\& meta.file_type().is_symlink() {/; s/let certified = load_certified_key(cert_path, key_path)?;/let Ok(certified) = load_certified_key(cert_path, key_path) else { warn!(domain = %vhost.server_name, "Skipping unreadable TLS certificate for vhost"); continue; };/' "${fx_dir}/crates/ferrousx-bin/src/main.rs"
+sed -i 's/let certified = load_certified_key(cert_path, key_path)?;/let Ok(certified) = load_certified_key(cert_path, key_path) else { warn!(domain = %vhost.server_name, "Skipping unreadable TLS certificate for vhost"); continue; };/' "${fx_dir}/crates/ferrousx-bin/src/main.rs"
 fi
 for _cfg_rs in "${fx_dir}/crates/ferrousx-config/src/config.rs" "${fx_dir}/crates/ferrousx-core/src/config.rs"; do
 [ -f "${_cfg_rs}" ] || continue
@@ -710,13 +761,27 @@ fi
 [ ! -x /usr/local/bin/wasmtime ] && [ -x /root/.wasmtime/bin/wasmtime ] && install -m 0755 /root/.wasmtime/bin/wasmtime /usr/local/bin/wasmtime || true
 if [ ! -x /usr/local/bin/wasmtime ] && command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
 local wt_arch="x86_64"; [ "${ARCH}" = "aarch64" ] && wt_arch="aarch64"
-local wt_url
-wt_url="$(curl -fsSL --connect-timeout 10 -H "Accept: application/vnd.github+json" "https://api.github.com/repos/bytecodealliance/wasmtime/releases/latest" 2>/dev/null | grep -oE "https://[^\"]+wasmtime-[^\"]+-${wt_arch}-linux\.tar\.xz" | head -n 1 || true)"
+local wt_json wt_url wt_sha
+wt_json="$(curl -fsSL --connect-timeout 10 -H "Accept: application/vnd.github+json" "https://api.github.com/repos/bytecodealliance/wasmtime/releases/latest" 2>/dev/null || true)"
+wt_url="$(printf '%s\n' "$wt_json" | grep -oE "https://[^\"]+wasmtime-[^\"]+-${wt_arch}-linux\.tar\.xz" | head -n 1 || true)"
 if [ -n "$wt_url" ]; then
+wt_sha="$(printf '%s\n' "$wt_json" | grep -B8 -F "$wt_url" | sed -n 's/.*"digest"[[:space:]]*:[[:space:]]*"sha256:\([0-9a-fA-F]\{64\}\)".*/\1/p' | head -n 1 || true)"
 mkdir -p "${TMP_DIR}/wt-dl"
-if curl -fsSL --retry 2 --connect-timeout 15 -o "${TMP_DIR}/wt-dl/wt.tar.xz" "$wt_url" && tar -xJf "${TMP_DIR}/wt-dl/wt.tar.xz" -C "${TMP_DIR}/wt-dl" 2>/dev/null; then
+if [ -z "$wt_sha" ] && curl -fsSL --connect-timeout 10 -o "${TMP_DIR}/wt-dl/wt.sha256" "${wt_url}.sha256" 2>/dev/null; then
+wt_sha="$(awk '{print $1}' "${TMP_DIR}/wt-dl/wt.sha256" | grep -E '^[0-9a-fA-F]{64}$' | head -n 1 || true)"
+fi
+if [ -z "$wt_sha" ] && [ "${INSECURE_SKIP_VERIFY}" != true ]; then
+echo -e "${YELLOW}[!] Skipping Wasmtime update: no SHA-256 digest available for ${wt_url}.${NC}" >&2
+elif curl -fsSL --retry 2 --connect-timeout 15 -o "${TMP_DIR}/wt-dl/wt.tar.xz" "$wt_url"; then
+if [ -n "$wt_sha" ]; then
+if ! (cd "${TMP_DIR}/wt-dl" && printf '%s  wt.tar.xz\n' "$wt_sha" | sha256sum -c -); then
+echo -e "${RED}[ERROR] SHA-256 verification FAILED for Wasmtime (${wt_url}).${NC}" >&2; exit 1
+fi
+fi
+if tar -xJf "${TMP_DIR}/wt-dl/wt.tar.xz" -C "${TMP_DIR}/wt-dl" 2>/dev/null; then
 local wt_bin; wt_bin="$(find "${TMP_DIR}/wt-dl" -type f -name wasmtime | head -n 1 || true)"
 [ -n "$wt_bin" ] && install -m 0755 "$wt_bin" /usr/local/bin/wasmtime || true
+fi
 fi
 fi
 fi
@@ -796,7 +861,10 @@ echo "FERROUS_BIND=${EXPLICIT_BIND}" >> /etc/ferrous-panel/panel.env
 fi
 PANEL_CONFIG_CHANGED=true
 elif ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?FERROUS_BIND=' /etc/ferrous-panel/panel.env 2>/dev/null; then
-echo "FERROUS_BIND=127.0.0.1" >> /etc/ferrous-panel/panel.env
+echo "FERROUS_BIND=0.0.0.0" >> /etc/ferrous-panel/panel.env
+fi
+if ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?FERROUS_TRUSTED_PROXIES=' /etc/ferrous-panel/panel.env 2>/dev/null; then
+echo "FERROUS_TRUSTED_PROXIES=127.0.0.1,::1" >> /etc/ferrous-panel/panel.env
 fi
 if [ -n "${VPS_PUBLIC_IP:-}" ] && [ "${VPS_PUBLIC_IP}" != "127.0.0.1" ]; then
 if ! grep -q '^FERROUS_PUBLIC_IP=' /etc/ferrous-panel/panel.env 2>/dev/null; then
@@ -822,6 +890,7 @@ if [ -f /etc/systemd/system/ferrous-panel.service ]; then
 if ! grep -q '^EnvironmentFile=-/etc/ferrous-panel/panel.env$' /etc/systemd/system/ferrous-panel.service 2>/dev/null \
 || ! grep -q '^Restart=always$' /etc/systemd/system/ferrous-panel.service 2>/dev/null \
 || ! grep -q '^TimeoutStopSec=' /etc/systemd/system/ferrous-panel.service 2>/dev/null \
+|| ! grep -q '^ProtectKernelTunables=true$' /etc/systemd/system/ferrous-panel.service 2>/dev/null \
 || grep -qE '(^Environment=.*FERROUS_PORT=|^ExecStart=.*--port)' /etc/systemd/system/ferrous-panel.service 2>/dev/null; then
 cat > /etc/systemd/system/ferrous-panel.service <<'EOF_SVC'
 [Unit]
@@ -840,6 +909,11 @@ TimeoutStopSec=15
 LimitNOFILE=65535
 NoNewPrivileges=true
 PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
 
 [Install]
 WantedBy=multi-user.target
@@ -848,7 +922,7 @@ systemctl daemon-reload 2>/dev/null || true
 fi
 fi
 ACTIVE_PANEL_PORT="$(read_panel_env_key FERROUS_PORT "8443")"
-ACTIVE_PANEL_BIND="$(read_panel_env_key FERROUS_BIND "127.0.0.1")"
+ACTIVE_PANEL_BIND="$(read_panel_env_key FERROUS_BIND "0.0.0.0")"
 ACTIVE_PANEL_ENTRANCE="$(read_panel_env_key FERROUS_SECURITY_ENTRANCE "/panel")"
 ACTIVE_PANEL_DOMAIN="$(read_panel_env_key FERROUS_CUSTOM_DOMAIN "")"
 if [ -n "${EXPLICIT_DOMAIN}" ]; then
@@ -892,7 +966,7 @@ fi
 fi
 ACTIVE_SECURE_COOKIE="$(read_panel_env_key FERROUS_SECURE_COOKIE "false")"
 if [ -n "${ACTIVE_PANEL_DOMAIN}" ] && [ -f "/etc/letsencrypt/live/${ACTIVE_PANEL_DOMAIN}/fullchain.pem" ] && [ -f "/etc/letsencrypt/live/${ACTIVE_PANEL_DOMAIN}/privkey.pem" ]; then
-mkdir -p /etc/ferrous-panel/ssl
+mkdir -p /etc/ferrous-panel/ssl && chmod 0700 /etc/ferrous-panel/ssl
 cp -fL "/etc/letsencrypt/live/${ACTIVE_PANEL_DOMAIN}/fullchain.pem" /etc/ferrous-panel/ssl/fullchain.pem 2>/dev/null || true
 cp -fL "/etc/letsencrypt/live/${ACTIVE_PANEL_DOMAIN}/privkey.pem" /etc/ferrous-panel/ssl/privkey.pem 2>/dev/null || true
 chmod 0644 /etc/ferrous-panel/ssl/fullchain.pem 2>/dev/null || true
@@ -903,15 +977,61 @@ echo "FERROUS_SSL_KEY=/etc/ferrous-panel/ssl/privkey.pem" >> /etc/ferrous-panel/
 PANEL_CONFIG_CHANGED=true
 fi
 if [ "${ACTIVE_SECURE_COOKIE}" != "true" ]; then
-sed -i 's|^FERROUS_SECURE_COOKIE=.*|FERROUS_SECURE_COOKIE=true|' /etc/ferrous-panel/panel.env
+grep -q '^FERROUS_SECURE_COOKIE=' /etc/ferrous-panel/panel.env 2>/dev/null \
+  && sed -i 's|^FERROUS_SECURE_COOKIE=.*|FERROUS_SECURE_COOKIE=true|' /etc/ferrous-panel/panel.env \
+  || echo "FERROUS_SECURE_COOKIE=true" >> /etc/ferrous-panel/panel.env
 ACTIVE_SECURE_COOKIE="true"; PANEL_CONFIG_CHANGED=true
+fi
+elif [ "${ACTIVE_PANEL_BIND}" != "127.0.0.1" ] && [ "${ACTIVE_PANEL_BIND}" != "::1" ] && [ -f /etc/ferrous-panel/panel.env ]; then
+mkdir -p /etc/ferrous-panel/ssl && chmod 0700 /etc/ferrous-panel/ssl
+if [ ! -s /etc/ferrous-panel/ssl/fullchain.pem ] || [ ! -s /etc/ferrous-panel/ssl/privkey.pem ]; then
+if command -v openssl >/dev/null 2>&1; then
+_cn="${ACTIVE_PANEL_DOMAIN:-${VPS_PUBLIC_IP:-ferrous-panel.local}}"
+_san="IP:127.0.0.1,DNS:localhost"
+[[ "${VPS_PUBLIC_IP:-}" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] && [ "${VPS_PUBLIC_IP}" != "127.0.0.1" ] && _san="IP:${VPS_PUBLIC_IP},${_san}"
+[ -n "${ACTIVE_PANEL_DOMAIN:-}" ] && _san="${_san},DNS:${ACTIVE_PANEL_DOMAIN}"
+_tc="/etc/ferrous-panel/ssl/fullchain.tmp.$$"; _tk="/etc/ferrous-panel/ssl/privkey.tmp.$$"
+if (umask 077 && openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+    -days 825 -sha256 -subj "/CN=${_cn}/O=FerrousPanel" \
+    -addext "basicConstraints=critical,CA:FALSE" \
+    -addext "keyUsage=critical,digitalSignature,keyEncipherment" \
+    -addext "extendedKeyUsage=serverAuth" \
+    -addext "subjectAltName=${_san}" \
+    -keyout "${_tk}" -out "${_tc}" >/dev/null 2>&1) \
+  || (umask 077 && openssl req -x509 -nodes -newkey rsa:2048 \
+    -days 825 -sha256 -subj "/CN=${_cn}/O=FerrousPanel" \
+    -addext "subjectAltName=${_san}" \
+    -keyout "${_tk}" -out "${_tc}" >/dev/null 2>&1); then
+chmod 0644 "${_tc}" && chmod 0600 "${_tk}"
+mv -f "${_tc}" /etc/ferrous-panel/ssl/fullchain.pem
+mv -f "${_tk}" /etc/ferrous-panel/ssl/privkey.pem
+echo -e "${GREEN}[+] Provisioned native Rustls HTTPS certificate for public panel (${_cn})${NC}"
+else
+rm -f "${_tc}" "${_tk}" 2>/dev/null || true
+fi
+fi
+fi
+if [ -s /etc/ferrous-panel/ssl/fullchain.pem ] && [ -s /etc/ferrous-panel/ssl/privkey.pem ]; then
+chmod 0644 /etc/ferrous-panel/ssl/fullchain.pem 2>/dev/null || true
+chmod 0600 /etc/ferrous-panel/ssl/privkey.pem 2>/dev/null || true
+if ! grep -q '^FERROUS_SSL_CERT=' /etc/ferrous-panel/panel.env 2>/dev/null; then
+echo "FERROUS_SSL_CERT=/etc/ferrous-panel/ssl/fullchain.pem" >> /etc/ferrous-panel/panel.env
+echo "FERROUS_SSL_KEY=/etc/ferrous-panel/ssl/privkey.pem" >> /etc/ferrous-panel/panel.env
+PANEL_CONFIG_CHANGED=true
+fi
+if [ "${ACTIVE_SECURE_COOKIE}" != "true" ]; then
+grep -q '^FERROUS_SECURE_COOKIE=' /etc/ferrous-panel/panel.env 2>/dev/null \
+  && sed -i 's|^FERROUS_SECURE_COOKIE=.*|FERROUS_SECURE_COOKIE=true|' /etc/ferrous-panel/panel.env \
+  || echo "FERROUS_SECURE_COOKIE=true" >> /etc/ferrous-panel/panel.env
+ACTIVE_SECURE_COOKIE="true"; PANEL_CONFIG_CHANGED=true
+fi
 fi
 fi
 if command -v ufw >/dev/null 2>&1; then
 ufw allow 80/tcp comment 'HTTP' >/dev/null 2>&1 || true
 ufw allow 443/tcp comment 'HTTPS' >/dev/null 2>&1 || true
 if [ "${ACTIVE_PANEL_BIND}" != "127.0.0.1" ] && [ "${ACTIVE_PANEL_BIND}" != "::1" ]; then
-ufw allow "${ACTIVE_PANEL_PORT}/tcp" comment 'FerrousPanel' >/dev/null 2>&1 || true
+ufw allow "${ACTIVE_PANEL_PORT}/tcp" comment 'FerrousPanel-HTTPS' >/dev/null 2>&1 || true
 fi
 fi
 ln -sf "${BIN_PANEL}" /usr/local/bin/fp

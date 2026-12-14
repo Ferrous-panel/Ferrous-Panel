@@ -193,17 +193,23 @@ async fn ensure_sql_engine_ready(
     Ok(())
 }
 
-fn generate_random_db_password() -> String {
+fn generate_random_db_password() -> Result<String, PanelError> {
     use rand::rngs::OsRng;
     use rand::RngCore;
-    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    let mut raw = [0u8; 20];
-    if OsRng.try_fill_bytes(&mut raw).is_err() {
-        return "FpDbPass9x2Km7Qv4Lw1".to_string();
+    const ALPHABET: &[u8; 64] =
+        b"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#%^&*";
+    let mut raw = [0u8; 24];
+    OsRng
+        .try_fill_bytes(&mut raw)
+        .map_err(|_| PanelError::Internal("OS entropy source unavailable".to_string()))?;
+    let mut out = String::with_capacity(24);
+    for b in raw {
+        let idx = usize::from(b & 0x3f);
+        if let Some(&ch) = ALPHABET.get(idx) {
+            out.push(char::from(ch));
+        }
     }
-    raw.iter()
-        .map(|&b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
-        .collect()
+    Ok(out)
 }
 
 fn should_use_runuser_postgres(executor: &dyn CommandExecutor) -> bool {
@@ -301,7 +307,6 @@ fn sqlite_query_rows(
     let mut stmt = conn.prepare(sql)?;
     let columns: Vec<String> = stmt
         .column_names()
-        .into_iter()
         .map(ToString::to_string)
         .collect();
     let col_count = columns.len();
@@ -811,9 +816,71 @@ async fn query_db_connections(
 }
 
 const MYPHPADMIN_SSO_USER: &str = "fp_myphpadmin";
-pub const MYPHPADMIN_SSO_PASS_FILE: &str = "/var/lib/phpmyadmin/myphpadmin.sso.key";
-pub const MYPHPADMIN_SSO_PASS_FILE_LEGACY: &str = "/etc/ferrous-panel/myphpadmin.sso.key";
+pub const MYPHPADMIN_SSO_PASS_FILE: &str = "/etc/ferrous-panel/myphpadmin.sso.key";
+pub const MYPHPADMIN_SSO_PASS_FILE_LEGACY: &str = "/var/lib/phpmyadmin/myphpadmin.sso.key";
+pub const PMA_WORKER_ENV_FILE: &str = "/etc/ferrous-panel/pma-worker.env";
 const SYNCED_MARIADB_SCHEMAS_KV_KEY: &str = "synced_mariadb_schemas";
+
+fn generate_osrng_alnum_secret(len: usize) -> Result<String, PanelError> {
+    use rand::rngs::OsRng;
+    use rand::RngCore;
+    const ALPHABET: &[u8; 64] =
+        b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+    let mut raw = vec![0u8; len];
+    OsRng
+        .try_fill_bytes(&mut raw)
+        .map_err(|_| PanelError::Internal("OS entropy source unavailable".to_string()))?;
+    let mut out = String::with_capacity(len);
+    for b in raw {
+        let idx = usize::from(b & 0x3f);
+        if let Some(&ch) = ALPHABET.get(idx) {
+            out.push(char::from(ch));
+        }
+    }
+    Ok(out)
+}
+
+/// Ensures `/etc/ferrous-panel/pma-worker.env` (`0600 root:root`) contains a random proxy secret
+/// shared strictly between `ferrous-panel` and the `ferrous-phpmyadmin.service` worker via
+/// systemd `EnvironmentFile=` (never exposed to `www-data` hosted websites).
+pub fn ensure_pma_worker_proxy_token() -> Result<String, PanelError> {
+    let env_path = Path::new(PMA_WORKER_ENV_FILE);
+    if let Ok(raw) = std::fs::read_to_string(env_path) {
+        for line in raw.lines() {
+            if let Some(val) = line.trim().strip_prefix("FERROUS_PMA_PROXY_TOKEN=") {
+                let tok = val.trim().trim_matches('"').trim_matches('\'');
+                if tok.len() >= 32
+                    && tok
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            env_path,
+                            std::fs::Permissions::from_mode(0o600),
+                        );
+                    }
+                    return Ok(tok.to_string());
+                }
+            }
+        }
+    }
+
+    let tok = generate_osrng_alnum_secret(48)?;
+    if let Some(parent) = env_path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let body = format!("FERROUS_PMA_PROXY_TOKEN={tok}\n");
+    atomic_write_file(env_path, body.as_bytes(), 0o600)?;
+    Ok(tok)
+}
 
 fn is_system_mysql_schema(name: &str) -> bool {
     matches!(
@@ -822,10 +889,11 @@ fn is_system_mysql_schema(name: &str) -> bool {
     )
 }
 
-/// Ensures a local-only MariaDB superuser (`fp_myphpadmin@localhost` / `127.0.0.1`) exists
-/// and stores its random 32-char credential in `/var/lib/phpmyadmin/myphpadmin.sso.key`
-/// (readable by `www-data` for `ferrous-phpmyadmin.service`) so `Myphpadmin` automatically
-/// logs into the Panel's MariaDB instance when the administrator is authenticated to FerrousPanel.
+/// Ensures a local-only MariaDB management user (`fp_myphpadmin@localhost` / `127.0.0.1`) exists
+/// and stores its random 32-char credential strictly in `/etc/ferrous-panel/myphpadmin.sso.key`
+/// (`root:root 0600` — unreadable by `www-data` hosted websites).
+/// `ferrous-panel` injects the credential per authenticated admin request together with a
+/// secret `X-Ferrous-PMA-Proxy-Token` header over loopback.
 pub async fn ensure_myphpadmin_sso_mysql_account(
     executor: &dyn CommandExecutor,
 ) -> Option<(String, String)> {
@@ -840,18 +908,10 @@ pub async fn ensure_myphpadmin_sso_mysql_account(
         .map(|s| s.trim().to_string())
         .filter(|s| s.len() >= 16 && !s.contains('\'') && !s.contains('\\'));
 
-    let sso_pw = existing_pw.unwrap_or_else(|| {
-        use rand::rngs::OsRng;
-        use rand::RngCore;
-        const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-        let mut raw = [0u8; 32];
-        if OsRng.try_fill_bytes(&mut raw).is_err() {
-            return String::new();
-        }
-        raw.iter()
-            .map(|&b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
-            .collect()
-    });
+    let sso_pw = match existing_pw {
+        Some(pw) => pw,
+        None => generate_osrng_alnum_secret(32).ok()?,
+    };
 
     if sso_pw.is_empty() {
         return None;
@@ -862,27 +922,23 @@ pub async fn ensure_myphpadmin_sso_mysql_account(
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
     }
-    let _ = atomic_write_file(key_path, sso_pw.as_bytes(), 0o640);
-    #[cfg(unix)]
-    if let Ok(groups) = std::fs::read_to_string("/etc/group") {
-        for line in groups.lines() {
-            if let Some(rest) = line.strip_prefix("www-data:") {
-                if let Some(gid_str) = rest.split(':').nth(1) {
-                    if let Ok(gid) = gid_str.trim().parse::<u32>() {
-                        let _ = std::os::unix::fs::chown(key_path, None, Some(gid));
-                    }
-                }
-                break;
-            }
-        }
+    let _ = atomic_write_file(key_path, sso_pw.as_bytes(), 0o600);
+    if executor.is_binary_available(AllowedBinary::Chown) {
+        let _ = executor
+            .run(
+                AllowedBinary::Chown,
+                &["root:root", MYPHPADMIN_SSO_PASS_FILE],
+                Duration::from_secs(5),
+            )
+            .await;
     }
-    if let Some(legacy_parent) = legacy_path.parent() {
-        let _ = std::fs::create_dir_all(legacy_parent);
+    // Remove legacy `/var/lib/phpmyadmin/myphpadmin.sso.key` so `www-data` can never read DB SSO secrets.
+    if legacy_path.exists() {
+        let _ = std::fs::remove_file(legacy_path);
     }
-    let _ = atomic_write_file(legacy_path, sso_pw.as_bytes(), 0o600);
 
     let Ok(quser) = escape_mysql_literal(MYPHPADMIN_SSO_USER) else {
         return None;
@@ -896,8 +952,10 @@ pub async fn ensure_myphpadmin_sso_mysql_account(
          CREATE USER IF NOT EXISTS {quser}@'127.0.0.1' IDENTIFIED BY {qpw}; \
          ALTER USER {quser}@'localhost' IDENTIFIED BY {qpw}; \
          ALTER USER {quser}@'127.0.0.1' IDENTIFIED BY {qpw}; \
-         GRANT ALL PRIVILEGES ON *.* TO {quser}@'localhost' WITH GRANT OPTION; \
-         GRANT ALL PRIVILEGES ON *.* TO {quser}@'127.0.0.1' WITH GRANT OPTION; \
+         GRANT ALL PRIVILEGES ON *.* TO {quser}@'localhost'; \
+         GRANT ALL PRIVILEGES ON *.* TO {quser}@'127.0.0.1'; \
+         REVOKE GRANT OPTION ON *.* FROM {quser}@'localhost'; \
+         REVOKE GRANT OPTION ON *.* FROM {quser}@'127.0.0.1'; \
          FLUSH PRIVILEGES;"
     );
     if run_mysql_stdin(executor, None, &grant_sql).await.is_ok() {
@@ -1031,7 +1089,8 @@ pub async fn reconcile_live_mariadb_schemas_into_store(
 }
 
 pub const PGADMIN_SSO_USER: &str = "fp_pgadmin";
-pub const PGADMIN_SSO_PASS_FILE: &str = "/var/lib/pgadmin/pgadmin.sso.key";
+pub const PGADMIN_SSO_PASS_FILE: &str = "/etc/ferrous-panel/pgadmin.sso.key";
+pub const PGADMIN_SSO_PASS_FILE_LEGACY: &str = "/var/lib/pgadmin/pgadmin.sso.key";
 pub const PGADMIN_PGPASS_FILE: &str = "/var/lib/pgadmin/pgpass";
 const SYNCED_POSTGRES_DBS_KV_KEY: &str = "synced_postgres_databases";
 
@@ -1042,32 +1101,27 @@ fn is_system_postgres_db(name: &str) -> bool {
     )
 }
 
-/// Ensures a local PostgreSQL superuser (`fp_pgadmin`) and `.pgpass` file (`/var/lib/pgadmin/pgpass`, `0600`)
-/// exist so pgAdmin 4 (`/pgadmin/`) automatically connects to the Panel's PostgreSQL server with zero password prompt.
+/// Ensures a local PostgreSQL role (`fp_pgadmin`) and `pgpass` file (`/var/lib/pgadmin/pgpass`, `0600`)
+/// exist while storing the master SSO key root-only (`0600`) in `/etc/ferrous-panel/pgadmin.sso.key`.
 pub async fn ensure_pgadmin_sso_postgres_account(
     executor: &dyn CommandExecutor,
+    service_owner: &str,
 ) -> Option<(String, String)> {
     if !executor.is_binary_available(AllowedBinary::Psql) {
         return None;
     }
     let key_path = Path::new(PGADMIN_SSO_PASS_FILE);
+    let legacy_key_path = Path::new(PGADMIN_SSO_PASS_FILE_LEGACY);
     let existing_pw = std::fs::read_to_string(key_path)
         .ok()
+        .or_else(|| std::fs::read_to_string(legacy_key_path).ok())
         .map(|s| s.trim().to_string())
         .filter(|s| s.len() >= 16 && !s.contains('\'') && !s.contains('\\') && !s.contains(':'));
 
-    let sso_pw = existing_pw.unwrap_or_else(|| {
-        use rand::rngs::OsRng;
-        use rand::RngCore;
-        const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-        let mut raw = [0u8; 32];
-        if OsRng.try_fill_bytes(&mut raw).is_err() {
-            return String::new();
-        }
-        raw.iter()
-            .map(|&b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
-            .collect()
-    });
+    let sso_pw = match existing_pw {
+        Some(pw) => pw,
+        None => generate_osrng_alnum_secret(32).ok()?,
+    };
     if sso_pw.is_empty() {
         return None;
     }
@@ -1077,13 +1131,20 @@ pub async fn ensure_pgadmin_sso_postgres_account(
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
     }
     if std::fs::read_to_string(key_path).ok().as_deref().map(str::trim) != Some(sso_pw.as_str()) {
         let _ = atomic_write_file(key_path, sso_pw.as_bytes(), 0o600);
     }
+    if legacy_key_path.exists() {
+        let _ = std::fs::remove_file(legacy_key_path);
+    }
+
     let pgpass_path = Path::new(PGADMIN_PGPASS_FILE);
+    if let Some(pgpass_parent) = pgpass_path.parent() {
+        let _ = std::fs::create_dir_all(pgpass_parent);
+    }
     let pgpass_content = format!(
         "127.0.0.1:5432:*:{PGADMIN_SSO_USER}:{sso_pw}\nlocalhost:5432:*:{PGADMIN_SSO_USER}:{sso_pw}\n"
     );
@@ -1094,11 +1155,15 @@ pub async fn ensure_pgadmin_sso_postgres_account(
         let _ = executor
             .run(
                 AllowedBinary::Chown,
-                &[
-                    "www-data:www-data",
-                    PGADMIN_SSO_PASS_FILE,
-                    PGADMIN_PGPASS_FILE,
-                ],
+                &["root:root", PGADMIN_SSO_PASS_FILE],
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+        let owner_spec = format!("{service_owner}:{service_owner}");
+        let _ = executor
+            .run(
+                AllowedBinary::Chown,
+                &[&owner_spec, PGADMIN_PGPASS_FILE],
                 std::time::Duration::from_secs(5),
             )
             .await;
@@ -1355,7 +1420,7 @@ pub async fn create_database(
             let raw_pw = match password_raw.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(p) => p,
                 None => {
-                    generated_pw = generate_random_db_password();
+                    generated_pw = generate_random_db_password()?;
                     generated_pw.as_str()
                 }
             };
@@ -1381,7 +1446,7 @@ pub async fn create_database(
             let raw_pw = match password_raw.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(p) => p,
                 None => {
-                    generated_pw = generate_random_db_password();
+                    generated_pw = generate_random_db_password()?;
                     generated_pw.as_str()
                 }
             };
@@ -1823,7 +1888,6 @@ fn export_sqlite_sql_sync(
                 let mut stmt = conn.prepare(&select_sql)?;
                 let col_names: Vec<String> = stmt
                     .column_names()
-                    .into_iter()
                     .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
                     .collect();
                 let cols_joined = col_names.join(", ");
@@ -2281,11 +2345,7 @@ pub async fn update_mysql_config_with_store(
 
     let path = cnf_path.unwrap_or_else(|| Path::new(DEFAULT_MARIADB_CNF));
     if let Some(my_cnf_raw) = patch.my_cnf_raw {
-        if my_cnf_raw.contains('\0') {
-            return Err(PanelError::Forbidden(
-                "NUL byte in my.cnf is forbidden".to_string(),
-            ));
-        }
+        validate_safe_my_cnf_raw(&my_cnf_raw)?;
         if !my_cnf_raw.trim().is_empty() && executor.is_binary_available(AllowedBinary::Mysql) {
             atomic_write_file(path, my_cnf_raw.as_bytes(), 0o644)?;
             if executor.is_binary_available(AllowedBinary::Systemctl) {
@@ -2304,6 +2364,77 @@ pub async fn update_mysql_config_with_store(
     }
 
     get_mysql_config_with_store(store, executor, Some(path), pma_port_default).await
+}
+
+fn validate_safe_my_cnf_raw(raw: &str) -> Result<(), PanelError> {
+    if raw.contains('\0') {
+        return Err(PanelError::Forbidden(
+            "NUL byte in my.cnf is forbidden".to_string(),
+        ));
+    }
+    if raw.len() > 256 * 1024 {
+        return Err(PanelError::Validation(
+            "my.cnf exceeds maximum 256 KiB size".to_string(),
+        ));
+    }
+    for (idx, line) in raw.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') || trimmed.starts_with('[') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("!includedir") || lower.starts_with("!include") {
+            let target = trimmed.split_whitespace().nth(1).unwrap_or("");
+            if target.contains("..") || !target.starts_with("/etc/mysql/") {
+                return Err(PanelError::Validation(format!(
+                    "line {line_no}: unsafe my.cnf include target '{target}'"
+                )));
+            }
+            continue;
+        }
+        let key = lower.split('=').next().unwrap_or("").trim().replace('-', "_");
+        if matches!(
+            key.as_str(),
+            "plugin_load"
+                | "plugin_load_add"
+                | "plugin_dir"
+                | "init_file"
+                | "malloc_lib"
+                | "loose_local_infile"
+        ) {
+            return Err(PanelError::Validation(format!(
+                "line {line_no}: dangerous my.cnf directive '{key}' is forbidden"
+            )));
+        }
+        if let Some((_, rhs_raw)) = lower.split_once('=') {
+            let rhs = rhs_raw.trim().trim_matches(['"', '\'']);
+            if key == "user" && rhs != "mysql" && rhs != "mariadb" {
+                return Err(PanelError::Validation(format!(
+                    "line {line_no}: my.cnf user must be 'mysql' or 'mariadb' (got '{rhs}')"
+                )));
+            }
+            if key == "datadir" && (!rhs.starts_with("/var/lib/mysql") || rhs.contains("..")) {
+                return Err(PanelError::Validation(format!(
+                    "line {line_no}: my.cnf datadir '{rhs}' must remain under /var/lib/mysql"
+                )));
+            }
+            if matches!(key.as_str(), "general_log_file" | "log_error" | "slow_query_log_file")
+                && (rhs.contains("..")
+                    || (!rhs.starts_with("/var/log/") && !rhs.starts_with("/var/lib/mysql/")))
+            {
+                return Err(PanelError::Validation(format!(
+                    "line {line_no}: my.cnf log path '{rhs}' must stay under /var/log/ or /var/lib/mysql/"
+                )));
+            }
+            if key == "secure_file_priv" && (rhs.is_empty() || rhs == "/") {
+                return Err(PanelError::Validation(format!(
+                    "line {line_no}: empty or root secure_file_priv is forbidden"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub async fn update_mysql_config(

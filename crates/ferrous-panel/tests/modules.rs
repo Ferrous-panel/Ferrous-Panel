@@ -762,10 +762,13 @@ fn apps_systemd_lifecycle_config_live_http_and_501_stubs() -> Result<()> {
             .map_err(|e| anyhow::anyhow!("update config failed: {e}"))?;
         ensure_eq(&cfg_resp.status(), &StatusCode::OK, "PUT /apps/{id}/config")?;
         let updated_unit = std::fs::read_to_string(&unit_file_path)?;
+        let env_file_path = cfg.data_dir.join("app-env/ferrous-app-api-example-com.env");
+        let env_file_text = std::fs::read_to_string(&env_file_path)?;
         ensure(
             updated_unit.contains("MemoryMax=1024M")
-                && updated_unit.contains("Environment=\"NODE_ENV=production\""),
-            "systemd unit updated cleanly",
+                && updated_unit.contains("EnvironmentFile=-")
+                && env_file_text.contains("NODE_ENV=\"production\""),
+            "systemd unit and 0600 EnvironmentFile updated cleanly",
         )?;
 
         // 5. Site-settings persists per-site redirects and returns 200 OK
@@ -1634,9 +1637,15 @@ fn website_setup_guards_reverse_proxy_autodb_and_delete_options() -> Result<()> 
         let unit_name = created["systemdUnit"].as_str().unwrap_or("");
         ensure(!unit_name.is_empty(), "Python/FastAPI must generate a systemd unit")?;
         let unit_content = std::fs::read_to_string(cfg.systemd_unit_dir.join(unit_name))?;
+        let unit_stem = unit_name.trim_end_matches(".service");
+        let env_content =
+            std::fs::read_to_string(cfg.data_dir.join("app-env").join(format!("{unit_stem}.env")))?;
         ensure(
-            unit_content.contains("DATABASE_URL=") && unit_content.contains(&format!("PORT={assigned_port}")),
-            "systemd unit must include injected DATABASE_URL and PORT env vars",
+            unit_content.contains("EnvironmentFile=-")
+                && !unit_content.contains("DATABASE_URL=")
+                && env_content.contains("DATABASE_URL=")
+                && env_content.contains(&format!("PORT=\"{assigned_port}\"")),
+            "systemd unit must isolate injected DATABASE_URL and PORT into 0600 EnvironmentFile",
         )?;
 
         // 2. Duplicate domain deployment must be rejected with 409 Conflict

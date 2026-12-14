@@ -5,7 +5,7 @@ use crate::state::AppState;
 use actix_web::{web, HttpRequest, HttpResponse};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateDatabaseRequest {
     pub name: String,
@@ -20,10 +20,31 @@ pub struct CreateDatabaseRequest {
     pub linked_app_id: String,
 }
 
-#[derive(Debug, Deserialize)]
+impl std::fmt::Debug for CreateDatabaseRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateDatabaseRequest")
+            .field("name", &self.name)
+            .field("engine", &self.engine)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("collation", &self.collation)
+            .field("linked_app_id", &self.linked_app_id)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangeDbPasswordRequest {
     pub password: String,
+}
+
+impl std::fmt::Debug for ChangeDbPasswordRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChangeDbPasswordRequest")
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize)]

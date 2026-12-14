@@ -820,6 +820,9 @@ pub async fn list_software_packages(
                     {
                         let cleaned = clean_version_output(&pkg.id, &ver);
                         if let Ok(mut g) = binary_version_cache().lock() {
+                            if g.len() > 256 {
+                                g.clear();
+                            }
                             g.insert(pkg.id.clone(), cleaned.clone());
                         }
                         pkg.version = cleaned;
@@ -1297,6 +1300,38 @@ pub async fn save_software_package_config(
     let Some(pkg) = pkgs.iter_mut().find(|p| p.id == id) else {
         return Err(PanelError::NotFound(format!("package '{id}' not found")));
     };
+
+    if config_content.contains('\0') {
+        return Err(PanelError::Forbidden(
+            "NUL byte in package configuration is forbidden".to_string(),
+        ));
+    }
+    if config_content.len() > 512 * 1024 {
+        return Err(PanelError::Validation(
+            "package configuration exceeds 512 KiB maximum size".to_string(),
+        ));
+    }
+    if matches!(id, "pkg-nginx" | "pkg-ferrousx") {
+        for (idx, line) in config_content.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.starts_with("lua_")
+                || lower.starts_with("perl_")
+                || lower.starts_with("js_import")
+                || lower.starts_with("js_content")
+                || lower.starts_with("client_body_in_file_only")
+            {
+                return Err(PanelError::Validation(format!(
+                    "line {}: dangerous web engine directive '{}' is forbidden",
+                    idx + 1,
+                    trimmed
+                )));
+            }
+        }
+    }
 
     let pkg_dir = config.data_dir.join("packages");
     std::fs::create_dir_all(&pkg_dir)?;

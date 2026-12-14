@@ -5,7 +5,6 @@ use ferrousx::server::FerrousxServer;
 use rustls::pki_types::{CertificateDer, ServerName};
 use std::fs;
 use std::future::Future;
-use std::io::BufReader;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -727,9 +726,9 @@ fn check_config_rejects_invalid_upstream_and_missing_tls_certs() -> TestResult {
 }
 
 fn read_first_cert_der(path: &Path) -> TestResult<CertificateDer<'static>> {
-    let f = fs::File::open(path)?;
-    let mut reader = BufReader::new(f);
-    let cert = rustls_pemfile::certs(&mut reader)
+    use rustls::pki_types::pem::PemObject as _;
+
+    let cert = CertificateDer::pem_file_iter(path)?
         .next()
         .ok_or("empty certificate file")??;
     Ok(cert)

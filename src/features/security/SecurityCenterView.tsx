@@ -224,14 +224,14 @@ export const SecurityCenterView: React.FC<SecurityCenterViewProps> = ({
 
             <div className="p-4 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-1">
               <div className="flex items-center justify-between text-xs text-slate-500">
-                <span>Tấn công L7 WAF Đã Chặn</span>
-                <Zap className="w-4 h-4 text-orange-500" />
+                <span>Tường lửa L7 WAF (Nội tuyến)</span>
+                <Zap className="w-4 h-4 text-amber-500" />
               </div>
-              <div className="text-lg font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-                {shield.wafRules.filter((r) => r.enabled).length}/{shield.wafRules.length} Luật Active
+              <div className="text-lg font-bold font-mono tabular-nums text-amber-600 dark:text-amber-400">
+                Chưa triển khai
               </div>
               <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                Đã chặn {shield.blockedL7AttacksToday} request độc hại · {shield.droppedPacketsTotal} gói XDP
+                Fail2ban đã chặn {shield.blockedL7AttacksToday} lượt · {shield.droppedPacketsTotal} gói drop kernel
               </div>
             </div>
 
@@ -249,7 +249,7 @@ export const SecurityCenterView: React.FC<SecurityCenterViewProps> = ({
             </div>
           </div>
 
-          {/* Rust Pingora Layer-7 WAF Rules Matrix */}
+          {/* Layer-7 WAF Rules Catalog — Backend L7 inspection unimplemented (HTTP 501) */}
           <div className="divide-y divide-slate-200 dark:divide-slate-800">
             {shield.wafRules.map((rule) => (
               <div
@@ -279,24 +279,13 @@ export const SecurityCenterView: React.FC<SecurityCenterViewProps> = ({
                 <div className="flex items-center gap-3 shrink-0">
                   <button
                     type="button"
+                    disabled
                     onClick={() => onToggleWafRule && onToggleWafRule(rule.id)}
-                    className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${
-                      rule.enabled
-                        ? 'bg-emerald-600 text-white'
-                        : 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
-                    }`}
+                    title="Chưa triển khai ở backend (HTTP 501) — vui lòng dùng UFW hoặc Fail2ban"
+                    className="px-3.5 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-not-allowed opacity-75"
                   >
-                    {rule.enabled ? (
-                      <>
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        Đang bảo vệ
-                      </>
-                    ) : (
-                      <>
-                        <Lock className="w-3.5 h-3.5" />
-                        Bật luật WAF
-                      </>
-                    )}
+                    <Lock className="w-3.5 h-3.5" />
+                    Chưa triển khai
                   </button>
                 </div>
               </div>
@@ -370,17 +359,12 @@ export const SecurityCenterView: React.FC<SecurityCenterViewProps> = ({
                   </td>
                   <td className="py-3 px-5 text-right">
                     <div className="inline-flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => onToggleUfwRule(rule.id)}
-                        className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                          rule.enabled
-                            ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
-                            : 'bg-slate-100 dark:bg-slate-800 text-slate-500'
-                        }`}
+                      <span
+                        title="UFW thực tế chỉ hỗ trợ thêm hoặc xóa luật; tắt/bật đơn lẻ chưa triển khai (HTTP 501)"
+                        className="px-2.5 py-1 text-xs font-medium rounded-md whitespace-nowrap shrink-0 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300"
                       >
-                        {rule.enabled ? 'Đang bật' : 'Tạm tắt'}
-                      </button>
+                        {rule.enabled ? 'Đang áp dụng' : 'Chưa triển khai'}
+                      </span>
                       <button
                         type="button"
                         onClick={() => onDeleteUfwRule(rule.id)}

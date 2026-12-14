@@ -405,7 +405,18 @@ pub struct AppState {
     pub telemetry: TelemetryCollector,
     pub webserver: WebServerManager,
     pub modules: ModuleStore,
+    allowed_admin_ips: RwLock<String>,
     last_history_sample_ts: Mutex<Option<i64>>,
+}
+
+fn load_initial_allowed_admin_ips(modules: &ModuleStore) -> String {
+    modules
+        .get_json::<crate::api::contract::PanelAdminAccount>("ext_panel_admin")
+        .ok()
+        .flatten()
+        .map(|a| a.allowed_admin_ips)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "0.0.0.0/0".to_string())
 }
 
 impl AppState {
@@ -415,6 +426,7 @@ impl AppState {
             load_or_init_credentials(&config.credentials_path(), &config.admin_username)?;
         let auth_store = AuthStore::open(&config.db_path())?;
         let modules = ModuleStore::open(&config.db_path())?;
+        let initial_allowed_ips = load_initial_allowed_admin_ips(&modules);
         let hook_exe = std::env::current_exe()
             .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/ferrous-panel"));
         let webserver = WebServerManager::open_system(&config.db_path(), hook_exe)?;
@@ -426,6 +438,7 @@ impl AppState {
             telemetry: TelemetryCollector::new(),
             webserver,
             modules,
+            allowed_admin_ips: RwLock::new(initial_allowed_ips),
             last_history_sample_ts: Mutex::new(None),
         };
         Ok((state, initial_password))
@@ -440,6 +453,7 @@ impl AppState {
             load_or_init_credentials(&config.credentials_path(), &config.admin_username)?;
         let auth_store = AuthStore::open(&config.db_path())?;
         let modules = ModuleStore::open(&config.db_path())?;
+        let initial_allowed_ips = load_initial_allowed_admin_ips(&modules);
         if config.is_production() {
             crate::modules::default_pages::ensure_system_default_landing_pages(&config.wwwroot);
         }
@@ -451,9 +465,37 @@ impl AppState {
             telemetry: TelemetryCollector::new(),
             webserver,
             modules,
+            allowed_admin_ips: RwLock::new(initial_allowed_ips),
             last_history_sample_ts: Mutex::new(None),
         };
         Ok((state, initial_password))
+    }
+
+    /// Updates the in-memory cached Panel admin IP allowlist immediately after settings change.
+    pub fn set_allowed_admin_ips(&self, allowlist: &str) {
+        if let Ok(mut guard) = self.allowed_admin_ips.write() {
+            let trimmed = allowlist.trim();
+            *guard = if trimmed.is_empty() {
+                "0.0.0.0/0".to_string()
+            } else {
+                trimmed.to_string()
+            };
+        }
+    }
+
+    /// Checks whether `client_ip` is permitted by the Panel admin IP allowlist.
+    /// Loopback (`127.0.0.1`, `::1`) is always allowed so local `fp` CLI and health checks never lock out.
+    #[must_use]
+    pub fn is_admin_ip_allowed(&self, client_ip: &str) -> bool {
+        if let Ok(ip) = client_ip.trim().parse::<IpAddr>() {
+            if ip.is_loopback() {
+                return true;
+            }
+        }
+        let Ok(guard) = self.allowed_admin_ips.read() else {
+            return true;
+        };
+        crate::auth::rate_limit::ip_matches_allowlist(client_ip, &guard)
     }
 
     /// Samples real host telemetry into SQLite `telemetry_history` (at most once per 60s unless `force = true`).

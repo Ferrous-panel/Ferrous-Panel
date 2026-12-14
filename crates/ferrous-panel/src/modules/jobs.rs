@@ -6,6 +6,7 @@ use chrono::Utc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+static JOB_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 fn generate_job_id(kind: &str) -> String {
     let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -62,6 +63,9 @@ pub fn spawn_rebuild_app_job(
     let job_id = job.id.clone();
     let domain = app.domain.clone();
     actix_web::rt::spawn(async move {
+        let Ok(_permit) = JOB_SEMAPHORE.acquire().await else {
+            return;
+        };
         let _ = state.modules.update_job(
             &job_id,
             "running",
@@ -149,6 +153,9 @@ pub fn spawn_git_deploy_job(
     let job_id = job.id.clone();
     let domain = app.domain.clone();
     actix_web::rt::spawn(async move {
+        let Ok(_permit) = JOB_SEMAPHORE.acquire().await else {
+            return;
+        };
         let _ = state.modules.update_job(
             &job_id,
             "running",
@@ -237,6 +244,9 @@ pub fn spawn_renew_ssl_job(
     let job_id = job.id.clone();
     let domain = app.domain.clone();
     actix_web::rt::spawn(async move {
+        let Ok(_permit) = JOB_SEMAPHORE.acquire().await else {
+            return;
+        };
         let _ = state.modules.update_job(
             &job_id,
             "running",
@@ -325,6 +335,9 @@ pub fn spawn_create_backup_job(
 
     let job_id = job.id.clone();
     actix_web::rt::spawn(async move {
+        let Ok(_permit) = JOB_SEMAPHORE.acquire().await else {
+            return;
+        };
         let _ = state.modules.update_job(
             &job_id,
             "running",

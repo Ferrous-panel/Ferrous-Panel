@@ -622,24 +622,32 @@ pub async fn probe_capabilities(
         },
     );
 
-    // 18. Polyglot FFI/IPC Compiler
+    // 18. Polyglot FFI/IPC Compiler (disabled by default until sandboxed compiler isolation lands)
+    let unsafe_compiler_enabled = std::env::var("FERROUS_ENABLE_UNSAFE_COMPILER")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+        .unwrap_or(false);
     let cargo_bin = executor.is_binary_available(AllowedBinary::Cargo);
     push_cap(
         &mut features,
         "polyglot_ffi",
         "Polyglot Rust FFI/IPC Bridge",
         "experimental",
-        if cargo_bin {
-            CapabilityStatus::Ready
+        if unsafe_compiler_enabled && cargo_bin {
+            CapabilityStatus::Experimental
         } else {
             CapabilityStatus::Unavailable
         },
-        if cargo_bin {
-            "Rust cargo toolchain ready for C-ABI FFI (.so) compilation".to_string()
+        if !unsafe_compiler_enabled {
+            "Chưa triển khai sandbox biên dịch an toàn (đã vô hiệu hoá mặc định vì lý do bảo mật)"
+                .to_string()
+        } else if cargo_bin {
+            "Experimental opt-in (FERROUS_ENABLE_UNSAFE_COMPILER=true) with cargo/rustc".to_string()
         } else {
             "Missing binary cargo/rustc".to_string()
         },
-        if cargo_bin {
+        if !unsafe_compiler_enabled {
+            "Disabled by default for host safety (sandbox isolation pending)".to_string()
+        } else if cargo_bin {
             String::new()
         } else {
             "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh".to_string()

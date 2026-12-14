@@ -15,38 +15,49 @@
 
 Open-source, 100% pure-Rust Ubuntu 22.04 / 24.04 LTS VPS Control Panel (`ferrous-panel` + optional `ferrousx-bin`).
 
-- **100% Pure-Rust Production Binary (Zero Node.js on VPS)**: The native web UI (`crates/ferrous-panel/src/ui/assets/`) is embedded directly into the `ferrous-panel` binary via `rust-embed` with zero Node.js runtime or build dependency on the server.
-- **Secure-by-Default Installer (`install.sh`)**: Defaults to loopback bind (`FERROUS_BIND=127.0.0.1`), enforces SHA-256 checksum verification (`SHA256SUMS.txt`, failing closed unless `--insecure-skip-verify` is explicitly passed), warns loudly when binding publicly without HTTPS, auto-provisions 2GB swap on low-RAM VPS (`< 4GB`), and uses Rust `stable (>= 1.89)`.
-- **Zero Fabricated Data & Live Capabilities (`GET /api/capabilities`)**: System metrics are read from `/proc` + `sysinfo`; all privileged host operations run via allowlisted argv execution (`execve`, no `sh -c`) with bounded 64 KiB stdout/stderr capture, verification readbacks, and automatic rollback on failure. Missing host packages report `unavailable` with install hints (and return `HTTP 409 Conflict` on execution) instead of simulating success.
+- **100% Pure-Rust Production Binary (Zero Node.js on VPS)**: The native web UI (`crates/ferrous-panel/src/ui/assets/`) is embedded directly into the `ferrous-panel` binary with zero Node.js runtime or build dependency on the server. (`src/` and `server.ts` are strictly dev/preview only and never enter production.)
+- **Internet-Ready & Secure-by-Default Installer (`install.sh`)**: Exposes the panel directly over the internet (`0.0.0.0:8443`) with **mandatory automatic native Rustls HTTPS** (ECDSA P-256 X.509v3 SAN certificate, `0600` private key), `HttpOnly; Secure; SameSite=Strict` cookies, `HSTS`, `X-CSRF-Token`, UFW (`default deny incoming`), and Fail2ban enabled out-of-the-box — while keeping internal workers and databases strictly on `127.0.0.1`. Pass `--local-only` if you prefer loopback-only SSH tunnel access.
+- **Hardened Rust Core (`#![forbid(unsafe_code)]`)**: Workspace-wide `#![forbid(unsafe_code)]`, strict Clippy denies (`unwrap_used`, `expect_used`, `panic`, `await_holding_lock`), release `overflow-checks = true`, SHA-256 release verification (`SHA256SUMS.txt`), `execve` allowlisted process execution with `env_clear()`, and zero fabricated telemetry (`GET /api/capabilities`).
 
 ---
 
 ## 1-Command Installation (Ubuntu 22.04 / 24.04 LTS)
 
-### Option A — Default Secure Loopback Install (Nginx Engine, `127.0.0.1:8443`)
+### Option A — Default Internet-Ready HTTPS Install (Nginx Engine, `https://<VPS_IP>:8443/panel`)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Ferrous-panel/Ferrous-Panel/main/install.sh | sudo bash
 ```
 
-Access securely over an SSH tunnel:
-```bash
-ssh -N -L 8443:127.0.0.1:8443 root@<VPS_IP>
-```
+What `install.sh` configures automatically:
+- **Publicly reachable & encrypted**: Websites on `:80` / `:443`, Panel + Database Studios (`/FPDatabase/`, `/phpmyadmin/`, `/pgadmin/`) on `https://<VPS_IP>:8443` with an auto-generated ECDSA P-256 SAN TLS certificate (`0600` key) and `FERROUS_SECURE_COOKIE=true`.
+- **Upgrade to trusted Let's Encrypt SSL** for your panel domain anytime:
+  ```bash
+  sudo fp ssl panel.yourdomain.com
+  ```
+- **Strictly loopback-only (blocked from internet by UFW)**: Internal PMA gateway (`127.0.0.1:888`), phpMyAdmin worker (`127.0.0.1:18889`, protected by `FERROUS_PMA_PROXY_TOKEN`), pgAdmin 4 worker (`127.0.0.1:18890`), FerrousX UDS (`/run/ferrousx/panel-admin.sock` `0600`), MariaDB (`3306`), and PostgreSQL (`5432`).
 
-### Option B — Pure-Rust Web Stack (FerrousX Engine)
+### Option B — Pure-Rust Web Stack (FerrousX Engine: HTTP/1.1 + HTTP/2 + TLS)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Ferrous-panel/Ferrous-Panel/main/install.sh | sudo bash -s -- --engine ferrousx
 ```
 
-### Custom Options, Public Bind (with HTTPS Warning), Update & Uninstall
+### Option C — Private Loopback-Only Install (SSH Tunnel / External Reverse Proxy)
 ```bash
-# Explicitly bind publicly (prints unencrypted HTTP & cookie warnings until HTTPS is configured):
-curl -fsSL https://raw.githubusercontent.com/Ferrous-panel/Ferrous-Panel/main/install.sh | sudo bash -s -- --bind 0.0.0.0 --port 8443 --entrance /admin
+curl -fsSL https://raw.githubusercontent.com/Ferrous-panel/Ferrous-Panel/main/install.sh | sudo bash -s -- --local-only
+# Then connect over SSH tunnel:
+ssh -N -L 8443:127.0.0.1:8443 root@<VPS_IP>
+```
 
-# Fast prebuilt binary mode (requires verified SHA256SUMS.txt):
+### Custom Options, Update & Uninstall
+```bash
+# Custom domain, port, entrance, and secure password input (never pass passwords as CLI flags):
+curl -fsSL https://raw.githubusercontent.com/Ferrous-panel/Ferrous-Panel/main/install.sh | sudo bash -s -- \
+  --domain panel.yourdomain.com --port 8443 --entrance /admin --admin-pass-stdin
+
+# Fast prebuilt binary mode (enforces verified SHA256SUMS.txt):
 curl -fsSL https://raw.githubusercontent.com/Ferrous-panel/Ferrous-Panel/main/install.sh | sudo bash -s -- --prebuilt-binary
 
-# 1-Command In-Place Update:
+# 1-Command In-Place Update (auto-upgrades public HTTP panels to native Rustls HTTPS):
 curl -fsSL https://raw.githubusercontent.com/Ferrous-panel/Ferrous-Panel/main/update.sh | sudo bash
 
 # Sync / Update FerrousX (`ferrousx-bin` + `ferrousx-ctl` + `ferrousx.env`):
@@ -58,54 +69,51 @@ curl -fsSL https://raw.githubusercontent.com/Ferrous-panel/Ferrous-Panel/main/un
 
 ---
 
-## Core Features (Production Ready on Ubuntu 22.04 / 24.04)
+## Security Architecture (Defense-in-Depth)
 
-1. **Authentication, Audit Log & Feature Registry (`GET /api/capabilities`)**
-   - 32-byte `OsRng` session tokens hashed (SHA-256) in SQLite, verified in constant time (`subtle`), Argon2id admin password (`0600`), login rate-limiting (`5` failures / `15m` / IP -> `HTTP 429`), `HttpOnly; SameSite=Strict` cookies (`Secure` auto-enabled with domain + TLS).
-   - `GET /api/capabilities` probes real host binaries, systemd units, and permissions, returning `ready | degraded | unavailable | experimental` with actionable `fixHint` commands.
-
-2. **Websites & Dual Web Server Engine (`nginx` ⇄ `ferrousx`)**
-   - Supports `static_spa`, `reverse_proxy` (including WebSockets), and `php_fpm`.
-   - Per-site settings enforced on **both** engines: `rateLimitRps` (Nginx `limit_req_zone`/`limit_req`; FerrousX per-IP token bucket with real `429` & `rate_limited` metrics), `redirects`, `hotlinkProtection`, `directoryAuth` (shared Apache/OpenSSL `$apr1$` htpasswd files), and `websocketEnabled`.
-   - Unsupported flags such as `http3Quic: true` on stock Ubuntu 24.04 Nginx 1.24 or FerrousX return `HTTP 409 Conflict` with an explicit explanation rather than silently ignoring the option.
-   - Zero-port-overlap engine switching with HTTP probe verification and automatic rollback on failure.
-   - Upstream-compatible FerrousX UDS Admin IPC (`/run/ferrousx/panel-admin.sock`) supporting `status`, `reload`, `panel_sync`, `vhost_add`, `vhost_del` with `SO_PEERCRED` + 256-bit token authentication and Zero-Downtime RCU reload.
-
-3. **SSL Certificates (Let's Encrypt / Certbot)**
-   - Pre-validates domain DNS resolution before invoking `certbot certonly --webroot -w /www/acme`, reads live X.509 expiry from `fullchain.pem`, manages systemd auto-renewal timers with `--deploy-hook`, and surfaces verbatim `certbot` errors.
-
-4. **Applications & Systemd Services (`/api/apps*`)**
-   - Git deployment with strict flag-injection validation (`--`), real `.service` units, background rebuild jobs, `systemctl is-active` readback verification, and `journalctl` failure diagnostics.
-
-5. **SafePath File Manager (`/api/files*`)**
-   - Strictly confined inside `/www/wwwroot` via `SafePath` canonicalization with symlink escape blocking.
-   - Hardened `remote-download` SSRF defense: `--max-redirs 0`, `--proto-redir =http,https`, DNS pre-resolution + `--resolve` IP pinning, blocking RFC1918, loopback, CGNAT `100.64.0.0/10`, link-local/metadata `169.254.169.254`, IPv4-mapped IPv6 `::ffff:a.b.c.d`, and decimal/hex/octal obfuscated hosts.
-   - Archive extraction validates both TAR (`tar -tf` + `tar -tvf`, space-safe filenames) and ZIP (`unzip -Z` + staging symlink check) against zip-slip and symlink attacks.
-
-6. **Databases (`MariaDB`, `PostgreSQL`, embedded `SQLite 3 WAL`) & Dual-Mode SQL Studio**
-   - Provisions databases/users, schema inspection, SQL execution, and dumps via `mysql`/`psql` with credentials piped over `stdin` (never exposed on argv or logs) and pure-Rust SQLite management.
-   - **Dual-Mode Database Administration**: Runs Pure-Rust **FerrousAdmin** (`/phpadmin/`) and **Myphpadmin 5.2.3** (`/phpmyadmin/`) side by side with automatic two-way MariaDB schema discovery and Panel-authenticated Single Sign-On (SSO).
-
-7. **Firewall (`UFW`), Fail2ban & SSH Hardening (`/api/security*`, `/api/ssh*`)**
-   - Real `ufw status numbered` readback and anti-lockout guard protecting active SSH and Panel ports unless confirmed (`?force=true`).
-   - Fail2ban ban/unban via `fail2ban-client`.
-   - OpenSSH configuration editing verified with `sshd -t` + automatic rollback, explicit `confirmPortChange` confirmation on port changes, real `ssh-keygen`, and strict read-only WebSSH allowlist.
-
-8. **Multi-PHP FPM, Mail Server (Postfix/Dovecot), Optimizer, Cron & Zstd Backups**
-   - **Multi-PHP (`8.4/8.3/8.2/8.1/7.4`)**: `php-fpm -t` syntax checks + rollback on `php.ini`/extension edits, per-site socket switching, `systemctl is-active` readback.
-   - **Mail Server**: Real OpenSSL RSA-2048 DKIM key generation (`0600`), real `dig +short TXT` verification for SPF/DKIM/DMARC, atomic Postfix virtual maps + `postmap` + reload rollback.
-   - **System Optimizer**: Allowlisted `sysctl` directives written to `/etc/sysctl.d/99-ferrous-optimizer.conf`, verified via `sysctl -p` + `/proc/sys` readback with rollback on error.
-   - **Cron & Backups**: Real `crontab -u` management, `tar --zstd` archives with SHA-256 verification before restore.
+| Layer | Protection |
+| :--- | :--- |
+| **Transport & TLS** | Native Rustls HTTPS (`h2`, `http/1.1`) via `rustls::pki_types` (512 KiB PEM cap), fail-closed if configured cert/key is invalid, automatic `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options` (`DENY` / `SAMEORIGIN` on embedded DB studios), and strict CSP. |
+| **Auth, Sessions & CSRF** | Argon2id (`0600` hash file), 32-byte `OsRng` tokens stored as SHA-256 hashes in SQLite, `subtle` constant-time checks, `ZeroizeOnDrop` secret wrappers, `HttpOnly; Secure; SameSite=Strict` cookies, server-issued `X-CSRF-Token` verified on cookie mutations, strict same-origin `Origin` check (supports both HTTP/1.1 `Host` and HTTP/2 `:authority`), and bounded per-IP login rate limiting (`5` failures / `15m` -> `429`). |
+| **Network & Proxy Trust** | Explicit `FERROUS_TRUSTED_PROXIES` (`127.0.0.1,::1` default) — untrusted `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`, and `Proxy:` (Httpoxy) headers are ignored across both `ferrous-panel` and `ferrousx`. Live `allowedAdminIps` IPv4/IPv6 CIDR enforcement in middleware (loopback anti-lockout preserved). |
+| **Process & Config Isolation** | Allowlisted `execve` binaries only (no shell interpolation), `Command::env_clear()` with minimal safe env, `--` argument-injection separation, process-group timeout termination, Nginx/FerrousX/Cron/DNS directive injection validators, and systemd hardening (`NoNewPrivileges`, `PrivateTmp`, `ProtectKernelTunables`, `ProtectControlGroups`, `RestrictSUIDSGID`, `LockPersonality`). App secrets isolated in `0600` `EnvironmentFile=-`. |
+| **File Manager Anti-TOCTOU** | Directory-descriptor confinement via `cap-std` (`openat` / no symlink escape) rooted under `/www/wwwroot`, SSRF-hardened `remote-download` (DNS pinning + blocking loopback/RFC1918/CGNAT/metadata/obfuscated IPs), and ZIP/TAR extraction with symlink/hardlink/device rejection plus entry-count, total-size, and zip-bomb ratio limits. |
+| **Error & Secret Hygiene** | Structured `requestId` error responses without leaking internal paths/commands to clients; secrets redacted in `Debug` impls, API responses, and audit logs. |
 
 ---
 
-## Experimental / Optional Subsystems
+## Core Features (Production Ready on Ubuntu 22.04 / 24.04)
 
-The following subsystems are explicitly marked **`experimental`** in `GET /api/capabilities` and the native UI. They require optional external runtimes/kernels and return `HTTP 409 Conflict` with install instructions when prerequisites are absent (never simulated):
+1. **Authentication, Live Capabilities (`GET /api/capabilities`) & Audit Log**
+   - Full session lifecycle, credential rotation (revokes all active sessions), live host capability matrix (`ready | degraded | unavailable | experimental`), and persistent security audit log.
+2. **Websites & Dual Web Server Engine (`nginx` ⇄ `ferrousx`)**
+   - `static_spa`, `reverse_proxy` (with WebSockets), and `php_fpm`.
+   - Per-site settings enforced on both engines: `rateLimitRps`, `redirects`, `hotlinkProtection`, `directoryAuth` (`$apr1$` htpasswd), and `websocketEnabled`.
+   - Zero-port-overlap engine switching with HTTP verification and automatic rollback on failure; FerrousX UDS Admin IPC (`/run/ferrousx/panel-admin.sock`) with `SO_PEERCRED` + 256-bit token auth and zero-downtime RCU reload.
+3. **SSL Certificates (Panel Native TLS + Let's Encrypt / Certbot)**
+   - Automatic native Rustls HTTPS for the Panel on `:8443` + Let's Encrypt HTTP-01 webroot provisioning (`/www/acme`), live X.509 expiry parsing, and systemd auto-renewal timers with `--deploy-hook`.
+4. **Applications & Systemd Services (`/api/apps*`)**
+   - Git deploy with strict `--` flag-injection and `protocol.file.allow=never` guards, `.service` unit management, isolated `0600` `EnvironmentFile=-` secrets, async Tokio health checks, and `journalctl` diagnostics.
+5. **File Manager v2.0 (`/api/files*`)**
+   - `cap-std` confined file browser, editor, upload/download, permissions, search, archive compress/extract (anti-zip-slip & anti-zip-bomb), and SSRF-hardened remote download.
+6. **Databases (`MariaDB`, `PostgreSQL`, `SQLite 3 WAL`) & Tri-Mode SQL Studios**
+   - Provisions databases/users, schemas, SQL execution, and dumps with credentials piped over `stdin` (never argv/logs) and strict identifier quoting.
+   - **FPSql & Database** (`/FPDatabase/` — 100% Pure-Rust SQL Studio), **Myphpadmin 5.2.3** (`/phpmyadmin/` — isolated `ferrous-pma` worker with proxy token), and **pgAdmin 4** (`/pgadmin/` — HTTP/2 cookie coalescing + Gunicorn proxy), all gated behind Panel cryptographic authentication and optional IPv4/IPv6 CIDR allowlists.
+7. **Firewall (`UFW`), Fail2ban & SSH Hardening (`/api/security*`, `/api/ssh*`)**
+   - Live `ufw status numbered` management with anti-lockout guard for active SSH/Panel ports, Fail2ban ban/unban, OpenSSH `sshd -t` validation + rollback, Ed25519 keygen, and read-only WebSSH allowlist.
+8. **Multi-PHP FPM, Mail Server (Postfix/Dovecot), Optimizer, Cron & Zstd Backups**
+   - Multi-PHP (`8.4/8.3/8.2/8.1/7.4`), OpenSSL RSA-2048 DKIM (`0600`) + live `dig` SPF/DKIM/DMARC verification, allowlisted `sysctl` optimizer with rollback, allowlisted `crontab` management, and SHA-256 verified `.tar.zst` backups.
 
-- **Edge Cloud (`edge_cloud_wasi`, `edge_cloud_oci`, `edge_cloud_wireguard`)**: Requires `wasmtime` (WASI workers), `podman` or `docker` (OCI containers), and `wg` (`wireguard-tools` for WireGuard peers).
-- **Polyglot FFI Bridge Compiler (`polyglot_ffi`)**: Requires `rustc` / `cargo` installed on the VPS to compile real cdylib/FFI crates.
-- **eBPF / XDP Anti-DDoS (`ebpf_xdp`)**: Currently limited to `sysctl` SYN-flood/network hardening and Layer-7 configuration; native kernel XDP bytecode attachment is experimental and not enabled by default.
+---
+
+## Optional / Disabled-by-Default Subsystems
+
+Subsystems requiring optional host runtimes or unsafe host execution are honestly reported in `GET /api/capabilities` and never simulated:
+
+- **Polyglot FFI Compiler (`polyglot_ffi`)**: **Disabled by default (`HTTP 501 Not Implemented`)** to prevent unsandboxed remote compilation/execution on the VPS.
+- **WAF / UFW Rule Toggle Stubs**: Explicitly return **`HTTP 501 Not Implemented`** and are labeled as unimplemented on the UI.
+- **Edge Cloud (`edge_cloud_wasi`, `edge_cloud_oci`, `edge_cloud_wireguard`)**: Requires `wasmtime`, `podman`/`docker`, or `wireguard-tools` (`wg`); returns `HTTP 409 Conflict` with install hints when absent.
+- **eBPF / XDP Anti-DDoS (`ebpf_xdp`)**: Currently scoped to `sysctl` SYN-flood/network hardening and Layer-7 rate limits; native kernel XDP bytecode attachment is experimental.
 
 ---
 
@@ -114,29 +122,33 @@ The following subsystems are explicitly marked **`experimental`** in `GET /api/c
 `fp` and `ferrous` are symlinks to `/usr/local/bin/ferrous-panel`:
 
 ```bash
-fp              # Interactive management menu
-fp status       # Show bind addr, mode, web engine & credential file path
-fp restart      # Restart ferrous-panel.service
-fp stop / start # Stop or start ferrous-panel.service
-fp passwd       # Update Admin password (Argon2id) or pass --generate
-fp port <PORT>  # Update FERROUS_PORT in panel.env & open UFW port
-fp repair       # Validate active web config & reload
-fp check        # Check systemd units & validate engine config
-fp logs         # Show journalctl logs for ferrous-panel.service
-fp webserver    # View or switch active engine (`fp webserver nginx|ferrousx`)
+fp                        # Interactive management menu
+fp status                 # Show bind addr, HTTPS/TLS state, URLs, web engine & credentials path
+fp ssl [domain]           # Issue/renew Panel HTTPS TLS (Let's Encrypt or ECDSA P-256 SAN self-signed)
+fp bind <0.0.0.0|127.0.0.1> # Switch public (auto-enables HTTPS + UFW) or local-only bind
+fp port <PORT>            # Update FERROUS_PORT in panel.env & open UFW port
+fp entrance <PATH>        # Update security entrance path (e.g. /admin)
+fp passwd                 # Update Admin password (Argon2id 0600) or pass --generate
+fp restart / stop / start # Control ferrous-panel.service
+fp repair / check         # Validate active web config, systemd units & reload
+fp logs                   # Show journalctl logs for ferrous-panel.service
+fp webserver              # View or switch active engine (`fp webserver nginx|ferrousx`)
 ```
 
 ---
 
-## Verification & Smoke Testing (Ubuntu 24.04)
+## Verification & Testing
 
 ```bash
 cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo build --release --workspace
+cargo test --workspace -- --test-threads=1
+cargo build --release --workspace --locked
 
-# Run full Ubuntu 24.04 end-to-end smoke & security verification:
+# Shell script syntax check:
+bash -n install.sh update.sh uninstall.sh scripts/smoke-test.sh
+
+# Full Ubuntu 24.04 end-to-end smoke & security verification:
 sudo bash scripts/smoke-test.sh
 ```
 
@@ -145,17 +157,17 @@ sudo bash scripts/smoke-test.sh
 ## Repository Structure
 
 ```text
-├── Cargo.toml                         # Rust 1.89+ Workspace (ferrous-panel + ferrousx)
-├── PROGRESS.md                        # Remediation & verification status log
+├── Cargo.toml                         # Rust 1.89+ Workspace (ferrous-panel + ferrousx, overflow-checks)
+├── branding/                          # FerrousPanel & FerrousX SVG/PNG/ICO brand assets & BRAND.md
 ├── crates/
 │   ├── ferrous-panel/                 # Control plane daemon, API, auth, modules, fp CLI & Native UI
 │   │   ├── src/ui/assets/             # Pure-Rust embedded Native UI (HTML/CSS/ES6, zero Node.js)
-│   │   └── tests/                     # Auth, contract, webserver, modules & security_and_real_ops tests
+│   │   └── tests/                     # Auth, contract, webserver, modules, proptest & security_audit_regressions
 │   └── ferrousx/                      # Standalone HTTP/HTTPS/FastCGI/WS Rust web server + UDS IPC
-│       └── tests/                     # Server & ipc_and_site_features E2E tests
+│       └── tests/                     # Server, ipc_and_site_features & security_regressions E2E tests
 ├── scripts/
-│   ├── panel.env.example              # Hardened default environment config (127.0.0.1, production mode)
-│   └── smoke-test.sh                  # Ubuntu 24.04 14-point smoke & security verification suite
+│   ├── panel.env.example              # Production public-HTTPS template (0.0.0.0:8443 + Rustls TLS)
+│   └── smoke-test.sh                  # Ubuntu 24.04 smoke & security verification suite (HTTP & HTTPS)
 ├── install.sh / update.sh / uninstall.sh
 └── .github/workflows/ci-release.yml   # Workspace clippy/test, Ubuntu 24.04 smoke test & tag-only releases
 ```

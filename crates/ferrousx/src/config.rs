@@ -5,7 +5,7 @@ use rustls::sign::CertifiedKey;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -143,10 +143,27 @@ pub struct MasterConfigToml {
     pub enable_phpmyadmin_route: bool,
     #[serde(default = "default_phpmyadmin_upstream")]
     pub phpmyadmin_upstream: String,
+    #[serde(default = "default_trusted_proxies")]
+    pub trusted_proxies: Vec<IpAddr>,
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
+    #[serde(default)]
+    pub tls13_only: bool,
+}
+
+fn default_max_connections() -> usize {
+    4096
 }
 
 fn default_phpmyadmin_upstream() -> String {
     "127.0.0.1:888".to_string()
+}
+
+fn default_trusted_proxies() -> Vec<IpAddr> {
+    vec![
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+    ]
 }
 
 impl Default for MasterConfigToml {
@@ -173,6 +190,9 @@ impl Default for MasterConfigToml {
             waf_mode: "block".to_string(),
             enable_phpmyadmin_route: true,
             phpmyadmin_upstream: default_phpmyadmin_upstream(),
+            trusted_proxies: default_trusted_proxies(),
+            max_connections: default_max_connections(),
+            tls13_only: false,
         }
     }
 }
@@ -535,6 +555,16 @@ pub struct ValidatedMasterConfig {
     pub waf_mode: String,
     pub enable_phpmyadmin_route: bool,
     pub phpmyadmin_upstream: Option<UpstreamOrigin>,
+    pub trusted_proxies: Vec<IpAddr>,
+    pub max_connections: usize,
+    pub tls13_only: bool,
+}
+
+impl ValidatedMasterConfig {
+    #[must_use]
+    pub fn is_trusted_proxy(&self, ip: IpAddr) -> bool {
+        self.trusted_proxies.contains(&ip)
+    }
 }
 
 #[derive(Debug)]
@@ -575,14 +605,32 @@ pub fn validate_absolute_clean_path(path: &Path, label: &str) -> Result<PathBuf,
     Ok(normalized)
 }
 
+const MAX_TOML_CONFIG_BYTES: u64 = 1024 * 1024;
+
+fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, ServerError> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path).map_err(|err| {
+        ServerError::Config(format!("cannot open config {}: {err}", path.display()))
+    })?;
+    let mut buf = String::new();
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited.read_to_string(&mut buf).map_err(|err| {
+        ServerError::Config(format!("cannot read config {}: {err}", path.display()))
+    })?;
+    if buf.len() as u64 > max_bytes {
+        return Err(ServerError::Config(format!(
+            "config {} exceeds maximum size of {} bytes",
+            path.display(),
+            max_bytes
+        )));
+    }
+    Ok(buf)
+}
+
 /// Loads and strictly validates `ferrousx.toml`, all `sites/*.toml`, and configured TLS certs/keys.
 pub fn load_bundle(master_path: &Path) -> Result<LoadedBundle, ServerError> {
-    let raw_master = std::fs::read_to_string(master_path).map_err(|err| {
-        ServerError::Config(format!(
-            "cannot read master config {}: {err}",
-            master_path.display()
-        ))
-    })?;
+    let raw_master = read_bounded_utf8_file(master_path, MAX_TOML_CONFIG_BYTES)?;
     let mut parsed_master: MasterConfigToml = toml::from_str(&raw_master)?;
     let env_map = load_default_env_map();
     if let Some(v) = resolve_env_var("FERROUSX_BIND_HTTP", &env_map) {
@@ -622,6 +670,30 @@ pub fn load_bundle(master_path: &Path) -> Result<LoadedBundle, ServerError> {
     if let Some(v) = resolve_env_var("FERROUSX_PHPMYADMIN_UPSTREAM", &env_map) {
         parsed_master.phpmyadmin_upstream = v;
     }
+    if let Some(v) = resolve_env_var("FERROUSX_MAX_CONNECTIONS", &env_map) {
+        if let Ok(parsed) = v.parse::<usize>() {
+            parsed_master.max_connections = parsed;
+        }
+    }
+    if let Some(v) = resolve_env_var("FERROUSX_TLS13_ONLY", &env_map).and_then(|s| parse_env_bool(&s)) {
+        parsed_master.tls13_only = v;
+    }
+    if let Some(v) = resolve_env_var("FERROUSX_TRUSTED_PROXIES", &env_map) {
+        let mut ips = Vec::new();
+        for part in v.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let ip: IpAddr = trimmed.parse().map_err(|err| {
+                ServerError::Config(format!(
+                    "invalid FERROUSX_TRUSTED_PROXIES IP '{trimmed}': {err}"
+                ))
+            })?;
+            ips.push(ip);
+        }
+        parsed_master.trusted_proxies = ips;
+    }
 
     let bind_http: SocketAddr = parsed_master.bind_http.trim().parse().map_err(|err| {
         ServerError::Config(format!(
@@ -644,9 +716,12 @@ pub fn load_bundle(master_path: &Path) -> Result<LoadedBundle, ServerError> {
             "all timeout_ms values must be greater than zero".to_string(),
         ));
     }
-    if parsed_master.max_header_bytes < 1024 || parsed_master.max_body_bytes == 0 {
+    if parsed_master.max_header_bytes < 1024
+        || parsed_master.max_body_bytes == 0
+        || parsed_master.max_connections == 0
+    {
         return Err(ServerError::Config(
-            "max_header_bytes must be >= 1024 and max_body_bytes > 0".to_string(),
+            "max_header_bytes must be >= 1024 and max_body_bytes/max_connections > 0".to_string(),
         ));
     }
 
@@ -700,6 +775,9 @@ pub fn load_bundle(master_path: &Path) -> Result<LoadedBundle, ServerError> {
         waf_mode: parsed_master.waf_mode,
         enable_phpmyadmin_route: parsed_master.enable_phpmyadmin_route,
         phpmyadmin_upstream,
+        trusted_proxies: parsed_master.trusted_proxies,
+        max_connections: parsed_master.max_connections.max(64),
+        tls13_only: parsed_master.tls13_only,
     };
 
     let mut site_files: Vec<PathBuf> = Vec::new();
@@ -719,7 +797,7 @@ pub fn load_bundle(master_path: &Path) -> Result<LoadedBundle, ServerError> {
     let mut sni_certs: HashMap<String, Arc<CertifiedKey>> = HashMap::new();
 
     for site_file in site_files {
-        let raw_site = std::fs::read_to_string(&site_file)?;
+        let raw_site = read_bounded_utf8_file(&site_file, MAX_TOML_CONFIG_BYTES)?;
         let parsed_site: SiteConfigToml = toml::from_str(&raw_site).map_err(|err| {
             ServerError::Config(format!("failed to parse {}: {err}", site_file.display()))
         })?;

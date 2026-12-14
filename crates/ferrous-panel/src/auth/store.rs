@@ -19,6 +19,7 @@ pub struct SessionRecord {
     pub id: String,
     pub username: String,
     pub expires_at: i64,
+    pub csrf_token: String,
 }
 
 /// Persisted security audit log entry returned by admin audit endpoints.
@@ -31,6 +32,36 @@ pub struct AuditLogEntry {
     pub ip: String,
     pub action: String,
     pub detail: String,
+}
+
+fn sanitize_audit_detail(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(512));
+    for ch in raw.chars() {
+        if matches!(ch, '\n' | '\r' | '\0') {
+            cleaned.push(' ');
+        } else {
+            cleaned.push(ch);
+        }
+        if cleaned.chars().count() >= 512 {
+            break;
+        }
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    for needle in [
+        "password=",
+        "passwd=",
+        "secret=",
+        "token=",
+        "authorization:",
+        "x-ferrous-pma-pass:",
+        "fp_admin_token=",
+    ] {
+        if let Some(pos) = lower.find(needle) {
+            let prefix = cleaned.get(..pos).unwrap_or("");
+            return format!("{prefix}{needle}[REDACTED]");
+        }
+    }
+    cleaned
 }
 
 /// Thread-safe SQLite store for authentication sessions and security audit logs.
@@ -61,7 +92,8 @@ impl AuthStore {
                 last_active_at INTEGER NOT NULL,
                 expires_at INTEGER NOT NULL,
                 ip TEXT NOT NULL,
-                user_agent TEXT NOT NULL
+                user_agent TEXT NOT NULL,
+                csrf_token TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
             CREATE TABLE IF NOT EXISTS audit_logs (
@@ -75,6 +107,25 @@ impl AuthStore {
             CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON audit_logs(timestamp);
             ",
         )?;
+
+        let mut has_csrf_col = false;
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for name_res in rows {
+                if name_res? == "csrf_token" {
+                    has_csrf_col = true;
+                    break;
+                }
+            }
+        }
+        if !has_csrf_col {
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN csrf_token TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -86,16 +137,18 @@ impl AuthStore {
             .map_err(|_| PanelError::Internal("database lock unavailable".to_string()))
     }
 
-    /// Creates a persisted session using a 32-byte `OsRng` token (stored hashed via SHA-256).
-    pub fn create_session(
+    /// Creates a persisted session using a 32-byte `OsRng` token (stored hashed via SHA-256)
+    /// and a 32-byte `OsRng` per-session CSRF token.
+    pub fn create_session_with_csrf(
         &self,
         username: &str,
         remember_me: bool,
         ip: &str,
         user_agent: &str,
-    ) -> Result<(RedactedSecret, i64), PanelError> {
+    ) -> Result<(RedactedSecret, RedactedSecret, i64), PanelError> {
         let raw_token = generate_session_token()?;
         let session_id = generate_session_token()?;
+        let csrf_token = generate_session_token()?;
         let token_digest = Sha256::digest(raw_token.expose().as_bytes());
         let now = Utc::now().timestamp();
         let ttl_secs = if remember_me {
@@ -103,13 +156,13 @@ impl AuthStore {
         } else {
             STANDARD_TTL_SECS
         };
-        let expires_at = now + ttl_secs;
+        let expires_at = now.saturating_add(ttl_secs);
 
         let conn = self.lock_conn()?;
         conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now])?;
         conn.execute(
-            "INSERT INTO sessions (id, token_hash, username, created_at, last_active_at, expires_at, ip, user_agent)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO sessions (id, token_hash, username, created_at, last_active_at, expires_at, ip, user_agent, csrf_token)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 session_id.expose(),
                 token_digest.as_slice(),
@@ -119,10 +172,24 @@ impl AuthStore {
                 expires_at,
                 ip,
                 user_agent,
+                csrf_token.expose(),
             ],
         )?;
 
-        Ok((raw_token, ttl_secs))
+        Ok((raw_token, csrf_token, ttl_secs))
+    }
+
+    /// Creates a persisted session returning `(session_token, ttl_secs)`.
+    pub fn create_session(
+        &self,
+        username: &str,
+        remember_me: bool,
+        ip: &str,
+        user_agent: &str,
+    ) -> Result<(RedactedSecret, i64), PanelError> {
+        let (tok, _csrf, ttl_secs) =
+            self.create_session_with_csrf(username, remember_me, ip, user_agent)?;
+        Ok((tok, ttl_secs))
     }
 
     /// Verifies a bearer/cookie token against SQLite non-expired sessions via O(1) unique index
@@ -137,23 +204,39 @@ impl AuthStore {
         let now = Utc::now().timestamp();
         let conn = self.lock_conn()?;
 
-        let row_opt: Option<(String, Vec<u8>, String, i64)> = conn
+        let row_opt: Option<(String, Vec<u8>, String, i64, String)> = conn
             .query_row(
-                "SELECT id, token_hash, username, expires_at FROM sessions WHERE token_hash = ?1 AND expires_at > ?2",
+                "SELECT id, token_hash, username, expires_at, csrf_token FROM sessions WHERE token_hash = ?1 AND expires_at > ?2",
                 params![presented_digest.as_slice(), now],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .optional()?;
 
         let matched = match row_opt {
-            Some((id, hash_bytes, username, expires_at))
+            Some((id, hash_bytes, username, expires_at, mut csrf_token))
                 if hash_bytes.len() == presented_digest.len()
                     && bool::from(hash_bytes.ct_eq(presented_digest.as_slice())) =>
             {
+                if csrf_token.is_empty() {
+                    csrf_token = generate_session_token()?.expose().to_string();
+                    let _ = conn.execute(
+                        "UPDATE sessions SET csrf_token = ?1 WHERE id = ?2",
+                        params![&csrf_token, &id],
+                    );
+                }
                 Some(SessionRecord {
                     id,
                     username,
                     expires_at,
+                    csrf_token,
                 })
             }
             _ => None,
@@ -186,27 +269,7 @@ impl AuthStore {
         Ok(affected)
     }
 
-    /// Checks whether there is at least one active administrator session recorded for `client_ip`.
-    pub fn has_active_session_for_ip(&self, client_ip: &str) -> bool {
-        let trimmed = client_ip.trim();
-        if trimmed.is_empty() || trimmed == "unknown" {
-            return false;
-        }
-        let Ok(conn) = self.lock_conn() else {
-            return false;
-        };
-        let now = Utc::now().timestamp();
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sessions WHERE ip = ?1 AND expires_at > ?2",
-                params![trimmed, now],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        count > 0
-    }
-
-    /// Appends an audit log entry (user, client IP, action, detail) with bounded retention.
+    /// Appends an audit log entry (user, client IP, action, redacted detail) with bounded retention.
     pub fn append_audit_log(
         &self,
         username: Option<&str>,
@@ -215,10 +278,11 @@ impl AuthStore {
         detail: &str,
     ) -> Result<(), PanelError> {
         let ts = Utc::now().to_rfc3339();
+        let safe_detail = sanitize_audit_detail(detail);
         let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO audit_logs (timestamp, username, ip, action, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![ts, username, ip, action, detail],
+            params![ts, username, ip, action, safe_detail],
         )?;
         let _ = conn.execute(
             "DELETE FROM audit_logs WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT ?1)",

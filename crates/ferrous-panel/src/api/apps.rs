@@ -53,13 +53,23 @@ pub struct InstallLetsEncryptRequest {
     pub skip_dns_check: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallCustomSslRequest {
     pub fullchain_pem: String,
     pub private_key_pem: String,
     #[serde(default = "default_true_flag")]
     pub force_https: bool,
+}
+
+impl std::fmt::Debug for InstallCustomSslRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InstallCustomSslRequest")
+            .field("fullchain_pem_len", &self.fullchain_pem.len())
+            .field("private_key_pem", &"[REDACTED]")
+            .field("force_https", &self.force_https)
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -372,6 +382,13 @@ pub async fn validate_nginx(
         }));
     }
 
+    if let Err(reason) = validate_safe_nginx_or_ferrousx_raw(content) {
+        return Ok(HttpResponse::Ok().json(NginxValidateResponse {
+            valid: false,
+            output: reason,
+        }));
+    }
+
     let is_ferrousx = matches!(
         body.web_server_engine,
         Some(WebServerEngineType::FerrousX)
@@ -412,6 +429,92 @@ pub async fn validate_nginx(
             },
         }))
     }
+}
+
+pub fn validate_safe_nginx_or_ferrousx_raw(raw: &str) -> Result<(), String> {
+    if raw.contains('\0') {
+        return Err("NUL byte is forbidden in web server configuration".to_string());
+    }
+    if raw.len() > 256 * 1024 {
+        return Err("configuration exceeds 256 KiB limit".to_string());
+    }
+    for (idx, line) in raw.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let forbidden_prefixes = [
+            "load_module",
+            "lua_",
+            "init_by_lua",
+            "content_by_lua",
+            "access_by_lua",
+            "rewrite_by_lua",
+            "perl_",
+            "js_import",
+            "js_set",
+            "js_content",
+            "client_body_in_file_only",
+            "control_socket",
+            "admin_token_file",
+        ];
+        if forbidden_prefixes.iter().any(|p| lower.starts_with(p)) {
+            return Err(format!(
+                "line {line_no}: forbidden unsafe directive '{trimmed}'"
+            ));
+        }
+        if lower.contains("..") {
+            return Err(format!(
+                "line {line_no}: path traversal '..' is forbidden in configuration"
+            ));
+        }
+        if lower.starts_with("include ") {
+            let arg = trimmed["include ".len()..].trim().trim_end_matches(';').trim();
+            let allowed = arg.starts_with("/etc/nginx/snippets/")
+                || arg.starts_with("/etc/nginx/conf.d/")
+                || arg == "fastcgi_params"
+                || arg == "mime.types"
+                || arg.starts_with("snippets/");
+            if !allowed {
+                return Err(format!(
+                    "line {line_no}: include target '{arg}' outside /etc/nginx/snippets/ is forbidden"
+                ));
+            }
+        }
+        if lower.starts_with("root ") || lower.starts_with("alias ") {
+            let arg = trimmed.split_whitespace().nth(1).unwrap_or("").trim_end_matches(';');
+            let forbidden_roots = [
+                "/etc",
+                "/root",
+                "/proc",
+                "/sys",
+                "/dev",
+                "/boot",
+                "/var/lib/ferrous-panel",
+            ];
+            if forbidden_roots.iter().any(|r| arg == *r || arg.starts_with(&format!("{r}/"))) {
+                return Err(format!(
+                    "line {line_no}: sensitive system path '{arg}' cannot be exposed as web root/alias"
+                ));
+            }
+        }
+        if lower.starts_with("access_log ") || lower.starts_with("error_log ") {
+            let arg = trimmed.split_whitespace().nth(1).unwrap_or("").trim_end_matches(';');
+            if arg != "off"
+                && arg != "stderr"
+                && arg != "/dev/null"
+                && !arg.starts_with("/var/log/")
+                && !arg.starts_with("/www/wwwlogs/")
+            {
+                return Err(format!(
+                    "line {line_no}: log destination '{arg}' must stay under /var/log/ or /www/wwwlogs/"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `POST /api/apps/{id}/test-http` — performs a real TCP HTTP `GET /` probe with `Host: <domain>`.

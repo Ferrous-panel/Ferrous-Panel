@@ -402,6 +402,39 @@ fn read_short_file_line(path: &Path) -> Option<String> {
     }
 }
 
+pub fn validate_update_repo_and_branch(
+    repo_raw: &str,
+    branch_raw: &str,
+) -> Result<(&'static str, String), PanelError> {
+    let clean_repo = repo_raw.trim();
+    let allowed_repo = match clean_repo {
+        "Ferrous-panel/Ferrous-Panel" => "Ferrous-panel/Ferrous-Panel",
+        "Ferrous-panel/FerrousX" => "Ferrous-panel/FerrousX",
+        _ => {
+            return Err(PanelError::Forbidden(format!(
+                "repository '{clean_repo}' is not in the allowlist"
+            )));
+        }
+    };
+    let clean_branch = branch_raw.trim();
+    if clean_branch.is_empty()
+        || clean_branch.len() > 64
+        || clean_branch.starts_with('-')
+        || clean_branch.starts_with('.')
+        || clean_branch.ends_with('/')
+        || clean_branch.contains("..")
+        || clean_branch.contains("//")
+        || !clean_branch
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+    {
+        return Err(PanelError::Validation(format!(
+            "invalid update branch '{clean_branch}'"
+        )));
+    }
+    Ok((allowed_repo, clean_branch.to_string()))
+}
+
 pub async fn get_panel_update_status(
     config: &Config,
     executor: &dyn CommandExecutor,
@@ -412,9 +445,10 @@ pub async fn get_panel_update_status(
         std::env::var("FERROUS_SRC_DIR")
             .unwrap_or_else(|_| "/usr/local/src/ferrous-panel".to_string()),
     );
-    let branch = std::env::var("FERROUS_BRANCH").unwrap_or_else(|_| "main".to_string());
-    let repo = std::env::var("FERROUS_REPO")
+    let raw_branch = std::env::var("FERROUS_BRANCH").unwrap_or_else(|_| "main".to_string());
+    let raw_repo = std::env::var("FERROUS_REPO")
         .unwrap_or_else(|_| "Ferrous-panel/Ferrous-Panel".to_string());
+    let (repo, branch) = validate_update_repo_and_branch(&raw_repo, &raw_branch)?;
 
     let mut installed_commit = read_short_file_line(&config.data_dir.join(".installed-commit"));
     if installed_commit.is_none()
@@ -447,7 +481,15 @@ pub async fn get_panel_update_status(
         if let Ok(out) = executor
             .run(
                 AllowedBinary::Git,
-                &["ls-remote", "--heads", &remote_url, &ref_query],
+                &[
+                    "-c",
+                    "protocol.file.allow=never",
+                    "ls-remote",
+                    "--heads",
+                    "--",
+                    &remote_url,
+                    &ref_query,
+                ],
                 Duration::from_secs(5),
             )
             .await
@@ -515,7 +557,7 @@ pub async fn get_panel_update_status(
         installed_commit,
         remote_commit,
         branch,
-        repo,
+        repo: repo.to_string(),
         update_available,
         updater_running,
         updater_unit,

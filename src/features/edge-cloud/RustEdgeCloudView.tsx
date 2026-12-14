@@ -636,6 +636,11 @@ export const RustEdgeCloudView: React.FC<RustEdgeCloudViewProps> = ({
                   />
                 </div>
 
+                <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
+                  <strong>Biên dịch mã Rust thô từ UI — Chưa triển khai sandbox:</strong> Mặc định backend trả{' '}
+                  <code className="font-mono">HTTP 501 Not Implemented</code> trừ khi bật <code className="font-mono">FERROUS_ENABLE_UNSAFE_COMPILER=true</code>.
+                </div>
+
                 <button
                   type="button"
                   onClick={() =>
@@ -655,8 +660,8 @@ export const RustEdgeCloudView: React.FC<RustEdgeCloudViewProps> = ({
                   <Plus className="w-4 h-4" />
                   <span>
                     {tr(
-                      'Biên dịch cargo build --target wasm32-wasip2 & Triển khai',
-                      'Compile cargo build --target wasm32-wasip2 & Deploy'
+                      'Biên dịch cargo build --target wasm32-wasip2 & Triển khai (Chưa triển khai)',
+                      'Compile cargo build --target wasm32-wasip2 & Deploy (Not Implemented)'
                     )}
                   </span>
                 </button>

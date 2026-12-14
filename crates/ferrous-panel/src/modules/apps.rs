@@ -18,10 +18,9 @@ use crate::webserver::{
 };
 use chrono::Utc;
 use std::collections::BTreeMap;
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use std::net::TcpStream;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const SYSTEMD_TIMEOUT: Duration = Duration::from_secs(20);
 const BUILD_TIMEOUT: Duration = Duration::from_secs(180);
@@ -919,13 +918,65 @@ fn validate_env_var(var: &EnvVar) -> Result<(String, String), PanelError> {
     Ok((key.to_string(), val.to_string()))
 }
 
-pub fn render_systemd_unit(
+const MASKED_ENV_VALUE: &str = "••••••••";
+
+fn is_secret_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.contains("PASSWORD")
+        || upper.contains("PASS")
+        || upper.contains("SECRET")
+        || upper.contains("TOKEN")
+        || upper.contains("KEY")
+        || upper == "DATABASE_URL"
+        || upper.contains("DSN")
+        || upper.contains("PRIVATE")
+        || upper.contains("CREDENTIAL")
+}
+
+fn mask_secret_env_vars(vars: &[EnvVar]) -> Vec<EnvVar> {
+    vars.iter()
+        .map(|ev| {
+            if is_secret_env_key(&ev.key) && !ev.value.is_empty() {
+                EnvVar {
+                    key: ev.key.clone(),
+                    value: MASKED_ENV_VALUE.to_string(),
+                }
+            } else {
+                ev.clone()
+            }
+        })
+        .collect()
+}
+
+fn write_app_env_file(
+    config: &Config,
+    unit: &ServiceName,
+    env_vars: &[(String, String)],
+) -> Result<PathBuf, PanelError> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let env_dir = config.data_dir.join("app-env");
+    std::fs::create_dir_all(&env_dir)?;
+    let _ = std::fs::set_permissions(&env_dir, std::fs::Permissions::from_mode(0o700));
+    let env_path = env_dir.join(format!("{}.env", unit.as_str()));
+
+    let mut body = String::from("# Managed by FerrousPanel (mode 0600)\n");
+    for (k, v) in env_vars {
+        let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
+        body.push_str(&format!("{k}=\"{escaped}\"\n"));
+    }
+    atomic_write_file(&env_path, body.as_bytes(), 0o600)?;
+    Ok(env_path)
+}
+
+pub fn render_systemd_unit_with_env_file(
     app_name: &str,
     domain: &Domain,
     working_dir: &Path,
     exec_start: &str,
     memory_limit_mb: u64,
     env_vars: &[(String, String)],
+    env_file_path: Option<&Path>,
 ) -> String {
     let mut out = String::new();
     out.push_str("[Unit]\n");
@@ -948,19 +999,44 @@ pub fn render_systemd_unit(
     }
     out.push_str("NoNewPrivileges=true\n");
     out.push_str("PrivateTmp=true\n");
+    out.push_str("ProtectKernelTunables=true\n");
+    out.push_str("ProtectControlGroups=true\n");
     if !env_vars.iter().any(|(k, _)| k == "PATH") {
         out.push_str("Environment=\"PATH=/usr/local/bin:/usr/bin:/bin\"\n");
     }
     if !env_vars.iter().any(|(k, _)| k == "HOME") {
         out.push_str("Environment=\"HOME=/var/www\"\n");
     }
-    for (k, v) in env_vars {
-        let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
-        out.push_str(&format!("Environment=\"{k}={escaped}\"\n"));
+    if let Some(env_path) = env_file_path {
+        out.push_str(&format!("EnvironmentFile=-{}\n", env_path.display()));
+    } else {
+        for (k, v) in env_vars {
+            let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
+            out.push_str(&format!("Environment=\"{k}={escaped}\"\n"));
+        }
     }
     out.push_str("\n[Install]\n");
     out.push_str("WantedBy=multi-user.target\n");
     out
+}
+
+pub fn render_systemd_unit(
+    app_name: &str,
+    domain: &Domain,
+    working_dir: &Path,
+    exec_start: &str,
+    memory_limit_mb: u64,
+    env_vars: &[(String, String)],
+) -> String {
+    render_systemd_unit_with_env_file(
+        app_name,
+        domain,
+        working_dir,
+        exec_start,
+        memory_limit_mb,
+        env_vars,
+        None,
+    )
 }
 
 async fn ensure_wwwroot_ownership(
@@ -1098,6 +1174,36 @@ fn normalize_git_repo_and_branch(
         }
     }
 
+    if url.starts_with("https://") || url.starts_with("http://") {
+        let validated = crate::modules::files::parse_and_validate_remote_url(&url)?;
+        url = validated.url;
+    } else {
+        // Validate SSH git remote host against loopback / internal SSRF targets
+        let host_part = if let Some(rest) = url.strip_prefix("git@") {
+            rest.split(':').next().unwrap_or("")
+        } else if let Some(rest) = url.strip_prefix("ssh://") {
+            let authority = rest.split('/').next().unwrap_or("");
+            let host_only = authority.rsplit('@').next().unwrap_or(authority);
+            host_only.split(':').next().unwrap_or("")
+        } else {
+            ""
+        };
+        let lower_host = host_part.trim().to_ascii_lowercase();
+        if lower_host.is_empty()
+            || lower_host == "localhost"
+            || lower_host.ends_with(".localhost")
+            || lower_host.ends_with(".local")
+            || lower_host.ends_with(".internal")
+            || lower_host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(crate::modules::files::is_forbidden_ssrf_ip)
+        {
+            return Err(PanelError::Forbidden(
+                "gitRepoUrl SSH remote target cannot point to loopback or internal hosts".to_string(),
+            ));
+        }
+    }
+
     let explicit_branch = branch_raw.trim();
     let branch_opt = if !explicit_branch.is_empty() {
         let b = validate_no_flag_injection(explicit_branch, "gitBranch")?;
@@ -1160,9 +1266,72 @@ async fn clone_or_sync_git_repository(
         ));
     }
 
+    if auto_install_git {
+        if safe_repo.starts_with("https://") || safe_repo.starts_with("http://") {
+            let parsed = crate::modules::files::parse_and_validate_remote_url(&safe_repo)?;
+            let addrs: Vec<std::net::SocketAddr> =
+                tokio::net::lookup_host((parsed.host.as_str(), parsed.port))
+                    .await
+                    .map_err(|e| {
+                        PanelError::Validation(format!(
+                            "DNS lookup failed for git host '{}': {e}",
+                            parsed.host
+                        ))
+                    })?
+                    .collect();
+            if addrs.is_empty()
+                || addrs
+                    .iter()
+                    .any(|a| crate::modules::files::is_forbidden_ssrf_ip(a.ip()))
+            {
+                return Err(PanelError::Forbidden(format!(
+                    "gitRepoUrl host '{}' resolved to missing or forbidden non-public IP",
+                    parsed.host
+                )));
+            }
+        } else {
+            let (ssh_host, ssh_port) = if let Some(rest) = safe_repo.strip_prefix("git@") {
+                (rest.split(':').next().unwrap_or("").trim(), 22u16)
+            } else if let Some(rest) = safe_repo.strip_prefix("ssh://") {
+                let auth = rest.split('/').next().unwrap_or("");
+                let hp = auth.rsplit('@').next().unwrap_or(auth);
+                if let Some((h, p)) = hp.rsplit_once(':') {
+                    (h.trim(), p.parse::<u16>().unwrap_or(22))
+                } else {
+                    (hp.trim(), 22u16)
+                }
+            } else {
+                ("", 22u16)
+            };
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((ssh_host, ssh_port))
+                .await
+                .map_err(|e| {
+                    PanelError::Validation(format!(
+                        "DNS lookup failed for SSH git host '{ssh_host}': {e}"
+                    ))
+                })?
+                .collect();
+            if addrs.is_empty()
+                || addrs
+                    .iter()
+                    .any(|a| crate::modules::files::is_forbidden_ssrf_ip(a.ip()))
+            {
+                return Err(PanelError::Forbidden(format!(
+                    "gitRepoUrl SSH host '{ssh_host}' resolved to missing or forbidden non-public IP"
+                )));
+            }
+        }
+    }
+
     std::fs::create_dir_all(working_dir)?;
+    let allow_proto = if safe_repo.starts_with("git@") || safe_repo.starts_with("ssh://") {
+        "https:http:ssh"
+    } else {
+        "https:http"
+    };
     let git_env = [
         ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_ALLOW_PROTOCOL", allow_proto),
         (
             "GIT_SSH_COMMAND",
             "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
@@ -1173,7 +1342,19 @@ async fn clone_or_sync_git_repository(
         let _ = executor
             .run_with_env(
                 AllowedBinary::Git,
-                &["remote", "set-url", "origin", "--", &safe_repo],
+                &[
+                    "-c",
+                    "protocol.file.allow=never",
+                    "-c",
+                    "protocol.ext.allow=never",
+                    "-c",
+                    "core.symlinks=false",
+                    "remote",
+                    "set-url",
+                    "origin",
+                    "--",
+                    &safe_repo,
+                ],
                 &git_env,
                 Some(working_dir),
                 SYSTEMD_TIMEOUT,
@@ -1185,7 +1366,19 @@ async fn clone_or_sync_git_repository(
             let fetch = executor
                 .run_with_env(
                     AllowedBinary::Git,
-                    &["fetch", "--depth", "1", "origin", b],
+                    &[
+                        "-c",
+                        "protocol.file.allow=never",
+                        "-c",
+                        "protocol.ext.allow=never",
+                        "-c",
+                        "core.symlinks=false",
+                        "fetch",
+                        "--depth",
+                        "1",
+                        "origin",
+                        b,
+                    ],
                     &git_env,
                     Some(working_dir),
                     BUILD_TIMEOUT,
@@ -1195,7 +1388,17 @@ async fn clone_or_sync_git_repository(
                 executor
                     .run_with_env(
                         AllowedBinary::Git,
-                        &["reset", "--hard", "FETCH_HEAD"],
+                        &[
+                            "-c",
+                            "protocol.file.allow=never",
+                            "-c",
+                            "protocol.ext.allow=never",
+                            "-c",
+                            "core.symlinks=false",
+                            "reset",
+                            "--hard",
+                            "FETCH_HEAD",
+                        ],
                         &git_env,
                         Some(working_dir),
                         SYSTEMD_TIMEOUT,
@@ -1205,7 +1408,19 @@ async fn clone_or_sync_git_repository(
                 executor
                     .run_with_env(
                         AllowedBinary::Git,
-                        &["pull", "--ff-only", "--", "origin", b],
+                        &[
+                            "-c",
+                            "protocol.file.allow=never",
+                            "-c",
+                            "protocol.ext.allow=never",
+                            "-c",
+                            "core.symlinks=false",
+                            "pull",
+                            "--ff-only",
+                            "--",
+                            "origin",
+                            b,
+                        ],
                         &git_env,
                         Some(working_dir),
                         BUILD_TIMEOUT,
@@ -1216,7 +1431,16 @@ async fn clone_or_sync_git_repository(
             executor
                 .run_with_env(
                     AllowedBinary::Git,
-                    &["pull", "--ff-only"],
+                    &[
+                        "-c",
+                        "protocol.file.allow=never",
+                        "-c",
+                        "protocol.ext.allow=never",
+                        "-c",
+                        "core.symlinks=false",
+                        "pull",
+                        "--ff-only",
+                    ],
                     &git_env,
                     Some(working_dir),
                     BUILD_TIMEOUT,
@@ -1254,6 +1478,12 @@ async fn clone_or_sync_git_repository(
                 .run_with_env(
                     AllowedBinary::Git,
                     &[
+                        "-c",
+                        "protocol.file.allow=never",
+                        "-c",
+                        "protocol.ext.allow=never",
+                        "-c",
+                        "core.symlinks=false",
                         "clone",
                         "--depth",
                         "1",
@@ -1272,7 +1502,20 @@ async fn clone_or_sync_git_repository(
             executor
                 .run_with_env(
                     AllowedBinary::Git,
-                    &["clone", "--depth", "1", "--", &safe_repo, &dest_str],
+                    &[
+                        "-c",
+                        "protocol.file.allow=never",
+                        "-c",
+                        "protocol.ext.allow=never",
+                        "-c",
+                        "core.symlinks=false",
+                        "clone",
+                        "--depth",
+                        "1",
+                        "--",
+                        &safe_repo,
+                        &dest_str,
+                    ],
                     &git_env,
                     None,
                     BUILD_TIMEOUT,
@@ -1289,7 +1532,20 @@ async fn clone_or_sync_git_repository(
                 if let Ok(fallback_out) = executor
                     .run_with_env(
                         AllowedBinary::Git,
-                        &["clone", "--depth", "1", "--", &safe_repo, &dest_str],
+                        &[
+                            "-c",
+                            "protocol.file.allow=never",
+                            "-c",
+                            "protocol.ext.allow=never",
+                            "-c",
+                            "core.symlinks=false",
+                            "clone",
+                            "--depth",
+                            "1",
+                            "--",
+                            &safe_repo,
+                            &dest_str,
+                        ],
                         &git_env,
                         None,
                         BUILD_TIMEOUT,
@@ -1316,7 +1572,21 @@ async fn clone_or_sync_git_repository(
     } else {
         // Directory already has placeholder files (e.g. index.html): initialize git in-place and reset to remote HEAD
         let _ = executor
-            .run_with_env(AllowedBinary::Git, &["init"], &git_env, Some(working_dir), SYSTEMD_TIMEOUT)
+            .run_with_env(
+                AllowedBinary::Git,
+                &[
+                    "-c",
+                    "protocol.file.allow=never",
+                    "-c",
+                    "protocol.ext.allow=never",
+                    "-c",
+                    "core.symlinks=false",
+                    "init",
+                ],
+                &git_env,
+                Some(working_dir),
+                SYSTEMD_TIMEOUT,
+            )
             .await;
         let _ = executor
             .run_with_env(
@@ -1340,7 +1610,19 @@ async fn clone_or_sync_git_repository(
             executor
                 .run_with_env(
                     AllowedBinary::Git,
-                    &["fetch", "--depth", "1", "origin", b],
+                    &[
+                        "-c",
+                        "protocol.file.allow=never",
+                        "-c",
+                        "protocol.ext.allow=never",
+                        "-c",
+                        "core.symlinks=false",
+                        "fetch",
+                        "--depth",
+                        "1",
+                        "origin",
+                        b,
+                    ],
                     &git_env,
                     Some(working_dir),
                     BUILD_TIMEOUT,
@@ -1350,7 +1632,19 @@ async fn clone_or_sync_git_repository(
             executor
                 .run_with_env(
                     AllowedBinary::Git,
-                    &["fetch", "--depth", "1", "origin", "HEAD"],
+                    &[
+                        "-c",
+                        "protocol.file.allow=never",
+                        "-c",
+                        "protocol.ext.allow=never",
+                        "-c",
+                        "core.symlinks=false",
+                        "fetch",
+                        "--depth",
+                        "1",
+                        "origin",
+                        "HEAD",
+                    ],
                     &git_env,
                     Some(working_dir),
                     BUILD_TIMEOUT,
@@ -1361,7 +1655,19 @@ async fn clone_or_sync_git_repository(
             if let Ok(fb) = executor
                 .run_with_env(
                     AllowedBinary::Git,
-                    &["fetch", "--depth", "1", "origin", "HEAD"],
+                    &[
+                        "-c",
+                        "protocol.file.allow=never",
+                        "-c",
+                        "protocol.ext.allow=never",
+                        "-c",
+                        "core.symlinks=false",
+                        "fetch",
+                        "--depth",
+                        "1",
+                        "origin",
+                        "HEAD",
+                    ],
                     &git_env,
                     Some(working_dir),
                     BUILD_TIMEOUT,
@@ -1396,7 +1702,18 @@ async fn clone_or_sync_git_repository(
         let checkout_out = executor
             .run_with_env(
                 AllowedBinary::Git,
-                &["checkout", "-B", checkout_branch, "FETCH_HEAD"],
+                &[
+                    "-c",
+                    "protocol.file.allow=never",
+                    "-c",
+                    "protocol.ext.allow=never",
+                    "-c",
+                    "core.symlinks=false",
+                    "checkout",
+                    "-B",
+                    checkout_branch,
+                    "FETCH_HEAD",
+                ],
                 &git_env,
                 Some(working_dir),
                 SYSTEMD_TIMEOUT,
@@ -1406,7 +1723,17 @@ async fn clone_or_sync_git_repository(
             let reset_out = executor
                 .run_with_env(
                     AllowedBinary::Git,
-                    &["reset", "--hard", "FETCH_HEAD"],
+                    &[
+                        "-c",
+                        "protocol.file.allow=never",
+                        "-c",
+                        "protocol.ext.allow=never",
+                        "-c",
+                        "core.symlinks=false",
+                        "reset",
+                        "--hard",
+                        "FETCH_HEAD",
+                    ],
                     &git_env,
                     Some(working_dir),
                     SYSTEMD_TIMEOUT,
@@ -1747,6 +2074,7 @@ async fn enrich_app_with_engine_hint(
         }
     }
 
+    app.env_vars = mask_secret_env_vars(&app.env_vars);
     app
 }
 
@@ -1836,24 +2164,24 @@ pub async fn list_apps(
                 };
             }
         }
+        app.env_vars = mask_secret_env_vars(&app.env_vars);
         enriched.push(app);
     }
     Ok(enriched)
 }
 
-fn generate_app_db_password() -> String {
+fn generate_app_db_password() -> Result<String, PanelError> {
     use rand::RngCore;
     let mut bytes = [0u8; 16];
-    if rand::rngs::OsRng.try_fill_bytes(&mut bytes).is_ok() {
-        let mut s = String::with_capacity(32);
-        for b in bytes {
-            use std::fmt::Write as _;
-            let _ = write!(s, "{b:02x}");
-        }
-        s
-    } else {
-        format!("fpDb{:x}9a7c", Utc::now().timestamp_millis())
+    rand::rngs::OsRng.try_fill_bytes(&mut bytes).map_err(|e| {
+        PanelError::Internal(format!("Failed to generate CSPRNG database password: {e}"))
+    })?;
+    let mut s = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
     }
+    Ok(s)
 }
 
 fn derive_db_identifier_from_domain(domain: &str, prefix: &str) -> String {
@@ -2102,7 +2430,7 @@ pub async fn deploy_app(
         let final_db_pass = if is_sqlite_engine {
             String::new()
         } else if req.db_password.trim().is_empty() {
-            generate_app_db_password()
+            generate_app_db_password()?
         } else {
             req.db_password.clone()
         };
@@ -2147,6 +2475,7 @@ pub async fn deploy_app(
         if config.is_production() && is_pg_engine {
             let _ = crate::modules::databases::ensure_pgadmin_sso_postgres_account(
                 webserver.executor().as_ref(),
+                "ferrous-pgadmin",
             )
             .await;
             if !Path::new("/var/lib/pgadmin/venv/bin/gunicorn").is_file() {
@@ -2193,13 +2522,15 @@ pub async fn deploy_app(
         let unit = unit_name_for_domain(&domain)?;
         let unit_file = unit.unit_file_name();
         let unit_path = config.systemd_unit_dir.join(&unit_file);
-        let unit_content = render_systemd_unit(
+        let env_file_path = write_app_env_file(config, &unit, &clean_envs)?;
+        let unit_content = render_systemd_unit_with_env_file(
             &app_name,
             &domain,
             &daemon_working_dir,
             &exec_start,
             req.memory_limit_mb,
             &clean_envs,
+            Some(&env_file_path),
         );
         atomic_write_file(&unit_path, unit_content.as_bytes(), 0o644)?;
 
@@ -2654,8 +2985,23 @@ pub async fn git_deploy_app(
                     .executor()
                     .run_with_env(
                         AllowedBinary::Git,
-                        &["pull", "--ff-only", "--", "origin", safe_branch],
-                        &[("GIT_TERMINAL_PROMPT", "0")],
+                        &[
+                            "-c",
+                            "protocol.file.allow=never",
+                            "-c",
+                            "protocol.ext.allow=never",
+                            "-c",
+                            "core.symlinks=false",
+                            "pull",
+                            "--ff-only",
+                            "--",
+                            "origin",
+                            safe_branch,
+                        ],
+                        &[
+                            ("GIT_TERMINAL_PROMPT", "0"),
+                            ("GIT_ALLOW_PROTOCOL", "https:http:ssh"),
+                        ],
                         Some(safe_working.as_path()),
                         BUILD_TIMEOUT,
                     )
@@ -2816,8 +3162,20 @@ pub async fn update_app_config(
         .get_app(id)?
         .ok_or_else(|| PanelError::NotFound(format!("application '{id}' not found")))?;
 
-    let mut validated_envs = Vec::with_capacity(env_vars.len());
-    for v in &env_vars {
+    let resolved_env_vars: Vec<EnvVar> = env_vars
+        .into_iter()
+        .map(|mut ev| {
+            if ev.value == MASKED_ENV_VALUE {
+                if let Some(prev) = app.env_vars.iter().find(|p| p.key == ev.key) {
+                    ev.value = prev.value.clone();
+                }
+            }
+            ev
+        })
+        .collect();
+
+    let mut validated_envs = Vec::with_capacity(resolved_env_vars.len());
+    for v in &resolved_env_vars {
         validated_envs.push(validate_env_var(v)?);
     }
 
@@ -2836,13 +3194,15 @@ pub async fn update_app_config(
         let exec_start = validate_exec_start(&normalized_exec)?;
         app.exec_command = exec_start.clone();
         ensure_default_js_envs(app.framework, app.internal_port, &mut validated_envs);
-        let content = render_systemd_unit(
+        let env_file_path = write_app_env_file(config, &unit, &validated_envs)?;
+        let content = render_systemd_unit_with_env_file(
             &app.name,
             &domain,
             safe_working.as_path(),
             &exec_start,
             memory_limit_mb,
             &validated_envs,
+            Some(&env_file_path),
         );
         atomic_write_file(&unit_path, content.as_bytes(), 0o644)?;
         let executor = webserver.executor();
@@ -2893,7 +3253,7 @@ pub async fn update_app_config(
     if let Some(ws) = websocket_enabled {
         app.websocket_enabled = ws;
     }
-    app.env_vars = env_vars;
+    app.env_vars = resolved_env_vars;
 
     let vhost_changed = app.rate_limit_rps != prev_rps
         || app.ssl_enabled != prev_ssl
@@ -3623,6 +3983,8 @@ pub async fn test_http_live(
     store: &ModuleStore,
     webserver: &WebServerManager,
 ) -> Result<WebsiteLiveTestResult, PanelError> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
     let app = store
         .get_app(id)?
         .ok_or_else(|| PanelError::NotFound(format!("application '{id}' not found")))?;
@@ -3631,75 +3993,66 @@ pub async fn test_http_live(
     let host_hdr = domain.as_str().to_string();
     let app_id_owned = app.id.clone();
 
-    tokio::task::spawn_blocking(move || {
-        let start = Instant::now();
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| {
-            PanelError::BadGateway(format!("TCP connect to {addr} failed for {host_hdr}: {e}"))
-        })?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-        let req = format!(
-            "GET / HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: ferrous-panel/1.0\r\nConnection: close\r\n\r\n"
-        );
-        stream.write_all(req.as_bytes()).map_err(|e| {
-            PanelError::BadGateway(format!("HTTP write failed for {host_hdr}: {e}"))
-        })?;
-        let mut buf = [0u8; 4096];
-        let mut total = 0usize;
-        loop {
-            match stream.read(&mut buf[total..]) {
-                Ok(0) => break,
-                Ok(n) => {
-                    total += n;
-                    if total == buf.len() {
-                        break;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => break,
-                Err(e) => {
-                    return Err(PanelError::BadGateway(format!(
-                        "HTTP read failed for {host_hdr}: {e}"
-                    )));
-                }
-            }
-        }
-        let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let raw = String::from_utf8_lossy(&buf[..total]);
-        let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_ref(), ""));
-        let mut lines = head.lines();
-        let status_line = lines.next().unwrap_or("");
-        let mut parts = status_line.splitn(3, ' ');
-        let proto = parts.next().unwrap_or("HTTP/1.1").to_string();
-        let status_code = parts
-            .next()
-            .and_then(|s| s.parse::<u16>().ok())
-            .ok_or_else(|| PanelError::BadGateway(format!("invalid HTTP status line: {status_line}")))?;
-        let status_text = parts.next().unwrap_or("").trim().to_string();
-
-        let mut headers = BTreeMap::new();
-        for hline in lines {
-            if let Some((k, v)) = hline.split_once(':') {
-                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-            }
-        }
-
-        let body_preview: String = body.chars().take(512).collect();
-        Ok(WebsiteLiveTestResult {
-            app_id: app_id_owned,
-            domain: host_hdr.clone(),
-            url: format!("http://{host_hdr}/"),
-            status_code,
-            status_text,
-            latency_ms: elapsed_ms,
-            protocol: proto,
-            tls_cipher: "none (plain HTTP probe)".to_string(),
-            headers,
-            body_preview,
-            verified_at: Utc::now().to_rfc3339(),
-        })
-    })
+    let start = std::time::Instant::now();
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::TcpStream::connect(addr),
+    )
     .await
-    .map_err(|_| PanelError::BadGateway("HTTP probe worker cancelled".to_string()))?
+    .map_err(|_| PanelError::BadGateway(format!("TCP connect to {addr} timed out for {host_hdr}")))?
+    .map_err(|e| {
+        PanelError::BadGateway(format!("TCP connect to {addr} failed for {host_hdr}: {e}"))
+    })?;
+
+    let req = format!(
+        "GET / HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: ferrous-panel/1.0\r\nConnection: close\r\n\r\n"
+    );
+    tokio::time::timeout(Duration::from_secs(5), stream.write_all(req.as_bytes()))
+        .await
+        .map_err(|_| PanelError::BadGateway(format!("HTTP write timed out for {host_hdr}")))?
+        .map_err(|e| PanelError::BadGateway(format!("HTTP write failed for {host_hdr}: {e}")))?;
+
+    let mut buf = Vec::with_capacity(8192);
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        stream.take(65_536).read_to_end(&mut buf),
+    )
+    .await;
+
+    let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let raw = String::from_utf8_lossy(&buf);
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_ref(), ""));
+    let mut lines = head.lines();
+    let status_line = lines.next().unwrap_or("");
+    let mut parts = status_line.splitn(3, ' ');
+    let proto = parts.next().unwrap_or("HTTP/1.1").to_string();
+    let status_code = parts
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| PanelError::BadGateway(format!("invalid HTTP status line: {status_line}")))?;
+    let status_text = parts.next().unwrap_or("").trim().to_string();
+
+    let mut headers = BTreeMap::new();
+    for hline in lines {
+        if let Some((k, v)) = hline.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let body_preview: String = body.chars().take(512).collect();
+    Ok(WebsiteLiveTestResult {
+        app_id: app_id_owned,
+        domain: host_hdr.clone(),
+        url: format!("http://{host_hdr}/"),
+        status_code,
+        status_text,
+        latency_ms: elapsed_ms,
+        protocol: proto,
+        tls_cipher: "none (plain HTTP probe)".to_string(),
+        headers,
+        body_preview,
+        verified_at: Utc::now().to_rfc3339(),
+    })
 }
 
 pub async fn delete_app(

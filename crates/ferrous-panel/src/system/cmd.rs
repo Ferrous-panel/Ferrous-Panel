@@ -406,7 +406,7 @@ impl AllowedBinary {
         }
     }
 
-    fn resolve_path(self) -> Result<&'static Path, PanelError> {
+    pub(crate) fn resolve_path(self) -> Result<&'static Path, PanelError> {
         for candidate in self.candidate_paths() {
             let p = Path::new(candidate);
             if p.is_file() {
@@ -526,7 +526,47 @@ pub async fn run(
     run_with_env(bin, args, &[], None, timeout).await
 }
 
-/// Runs an allowlisted binary directly (`execve`, no shell) with optional environment variables and cwd.
+fn configure_clean_child_env(cmd: &mut Command, envs: &[(&str, &str)]) {
+    cmd.env_clear();
+    cmd.env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    cmd.env("LANG", "C.UTF-8");
+    cmd.env("LC_ALL", "C.UTF-8");
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty() && !h.contains('\0'))
+        .unwrap_or_else(|| "/root".to_string());
+    cmd.env("HOME", home);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+}
+
+async fn run_child_with_group_timeout(
+    child: tokio::process::Child,
+    timeout: Duration,
+    read_stdout: bool,
+    read_stderr: bool,
+    bin_label: &'static str,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), PanelError> {
+    let pgid = child.id().and_then(|u| i32::try_from(u).ok()).filter(|&p| p > 1);
+    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+    match tokio::time::timeout(timeout, wait_child_bounded(child, read_stdout, read_stderr)).await {
+        Ok(res) => res.map_err(PanelError::from),
+        Err(_) => {
+            if let Some(raw_pgid) = pgid {
+                if let Some(pid) = rustix::process::Pid::from_raw(raw_pgid) {
+                    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::Kill);
+                }
+            }
+            Err(PanelError::CommandTimeout {
+                binary: bin_label,
+                timeout_ms,
+            })
+        }
+    }
+}
+
+/// Runs an allowlisted binary directly (`execve`, no shell) with cleaned environment variables and cwd.
 pub async fn run_with_env(
     bin: AllowedBinary,
     args: &[&str],
@@ -562,24 +602,16 @@ pub async fn run_with_env(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
+    configure_clean_child_env(&mut cmd, envs);
 
     let child = cmd.spawn()?;
-    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-
     let (status, stdout_bytes, stderr_bytes) =
-        tokio::time::timeout(timeout, wait_child_bounded(child, true, true))
-            .await
-            .map_err(|_| PanelError::CommandTimeout {
-                binary: bin.label(),
-                timeout_ms,
-            })??;
+        run_child_with_group_timeout(child, timeout, true, true, bin.label()).await?;
 
     Ok(CmdOutput {
         exit_code: status.code(),
@@ -614,7 +646,9 @@ pub async fn run_with_stdin(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true);
+    configure_clean_child_env(&mut cmd, &[]);
 
     let mut child = cmd.spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
@@ -622,14 +656,8 @@ pub async fn run_with_stdin(
         let _ = stdin.shutdown().await;
     }
 
-    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
     let (status, stdout_bytes, stderr_bytes) =
-        tokio::time::timeout(timeout, wait_child_bounded(child, true, true))
-            .await
-            .map_err(|_| PanelError::CommandTimeout {
-                binary: bin.label(),
-                timeout_ms,
-            })??;
+        run_child_with_group_timeout(child, timeout, true, true, bin.label()).await?;
 
     Ok(CmdOutput {
         exit_code: status.code(),
@@ -678,17 +706,13 @@ pub async fn run_to_file(
         .stdin(Stdio::null())
         .stdout(Stdio::from(out_file))
         .stderr(Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true);
+    configure_clean_child_env(&mut cmd, &[]);
 
     let child = cmd.spawn()?;
-    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
     let (status, _stdout_bytes, stderr_bytes) =
-        tokio::time::timeout(timeout, wait_child_bounded(child, false, true))
-            .await
-            .map_err(|_| PanelError::CommandTimeout {
-                binary: bin.label(),
-                timeout_ms,
-            })??;
+        run_child_with_group_timeout(child, timeout, false, true, bin.label()).await?;
 
     Ok(CmdOutput {
         exit_code: status.code(),

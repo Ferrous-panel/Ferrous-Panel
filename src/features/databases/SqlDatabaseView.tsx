@@ -89,11 +89,18 @@ function isLoopbackOrEmptyHost(host?: string | null): boolean {
 function generateStrongSqlPassword(): string {
   const chars =
     'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*';
+  const maxValid = Math.floor(0x100000000 / chars.length) * chars.length;
+  const buf = new Uint32Array(1);
   let out = 'Sql#';
-  for (let i = 0; i < 14; i++) {
-    out += chars.charAt(Math.floor(Math.random() * chars.length));
+  for (let i = 0; i < 16; i++) {
+    let val = maxValid;
+    while (val >= maxValid) {
+      window.crypto.getRandomValues(buf);
+      val = buf[0] ?? 0;
+    }
+    out += chars.charAt(val % chars.length);
   }
-  return out + '!9';
+  return out;
 }
 
 export const SqlDatabaseView: React.FC<SqlDatabaseViewProps> = ({

@@ -141,6 +141,14 @@ pub async fn compile_polyglot_bridge(
     executor: &dyn CommandExecutor,
     req: &PolyglotCompileRequest,
 ) -> Result<PolyglotCompileResult, PanelError> {
+    let unsafe_compiler_enabled = std::env::var("FERROUS_ENABLE_UNSAFE_COMPILER")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+        .unwrap_or(false);
+    if !unsafe_compiler_enabled {
+        return Err(PanelError::NotImplemented(
+            "Chưa triển khai sandbox biên dịch cô lập; module biên dịch FFI/cdylib trên host đã bị vô hiệu hoá mặc định",
+        ));
+    }
     let mod_name = if req.module_name.trim().is_empty() {
         "ferrous_bridge"
     } else {

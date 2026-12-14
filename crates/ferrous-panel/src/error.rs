@@ -1,7 +1,26 @@
 use actix_web::http::StatusCode;
 use actix_web::{HttpResponse, ResponseError};
+use rand::rngs::OsRng;
+use rand::RngCore as _;
 use serde::Serialize;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
+
+static ERROR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_request_id() -> String {
+    let mut bytes = [0u8; 8];
+    if OsRng.try_fill_bytes(&mut bytes).is_ok() {
+        let mut out = String::with_capacity(16);
+        for b in bytes {
+            let _ = write!(out, "{b:02x}");
+        }
+        return out;
+    }
+    let seq = ERROR_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("req-{seq:012x}")
+}
 
 /// Unified application error type for `ferrous-panel`.
 #[derive(Debug, Error)]
@@ -62,6 +81,7 @@ struct ErrorEnvelope {
     success: bool,
     status: u16,
     error: String,
+    request_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     authenticated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -92,15 +112,38 @@ impl ResponseError for PanelError {
 
     fn error_response(&self) -> HttpResponse {
         let code = self.status_code();
+        let request_id = next_request_id();
         let is_unauth = matches!(self, Self::Unauthorized(_));
         let retry_after_secs = match self {
             Self::RateLimited { retry_after_secs } => Some(*retry_after_secs),
             _ => None,
         };
 
+        if matches!(
+            self,
+            Self::CommandFailed { .. }
+                | Self::Io(_)
+                | Self::Sqlite(_)
+                | Self::Json(_)
+                | Self::Internal(_)
+                | Self::BadGateway(_)
+        ) {
+            tracing::warn!(
+                request_id = %request_id,
+                status = code.as_u16(),
+                error = %self,
+                "panel error response emitted"
+            );
+        }
+
         let safe_message = match self {
-            Self::Sqlite(_) => "internal storage error".to_string(),
-            Self::Internal(_) => "internal server error".to_string(),
+            Self::Sqlite(_) => format!("internal storage error (ref {request_id})"),
+            Self::Internal(_) => format!("internal server error (ref {request_id})"),
+            Self::Io(_) => format!("system I/O error (ref {request_id})"),
+            Self::Json(_) => format!("invalid JSON request payload (ref {request_id})"),
+            Self::CommandFailed {
+                binary, exit_code, ..
+            } => format!("command '{binary}' failed (exit={exit_code:?}; ref {request_id})"),
             other => other.to_string(),
         };
 
@@ -113,6 +156,7 @@ impl ResponseError for PanelError {
             success: false,
             status: code.as_u16(),
             error: safe_message,
+            request_id,
             authenticated: if is_unauth { Some(false) } else { None },
             expired: if is_unauth { Some(true) } else { None },
             retry_after_secs,

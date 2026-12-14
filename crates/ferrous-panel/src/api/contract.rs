@@ -21,13 +21,23 @@ pub struct HealthResponse {
     pub timestamp: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginRequest {
     pub username: String,
     pub password: String,
     #[serde(default)]
     pub remember_me: bool,
+}
+
+impl std::fmt::Debug for LoginRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginRequest")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("remember_me", &self.remember_me)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,13 +50,24 @@ pub struct AuthUserDto {
     pub custom_domain: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginResponse {
     pub success: bool,
     pub token: String,
     pub user: AuthUserDto,
     pub message: String,
+}
+
+impl std::fmt::Debug for LoginResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginResponse")
+            .field("success", &self.success)
+            .field("token", &"[REDACTED]")
+            .field("user", &self.user)
+            .field("message", &self.message)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,7 +217,7 @@ pub struct HotlinkProtectionConfig {
     pub block_empty_referer: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DirectoryPrivacyItem {
     pub id: String,
@@ -206,6 +227,19 @@ pub struct DirectoryPrivacyItem {
     pub enabled: bool,
     #[serde(default, skip_serializing)]
     pub password: Option<String>,
+}
+
+impl std::fmt::Debug for DirectoryPrivacyItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectoryPrivacyItem")
+            .field("id", &self.id)
+            .field("path", &self.path)
+            .field("label", &self.label)
+            .field("username", &self.username)
+            .field("enabled", &self.enabled)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -268,7 +302,7 @@ pub struct ManagedApp {
     pub setup_summary: Option<OneClickSetupSummary>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OneClickSetupSummary {
     pub site_url: String,
@@ -283,6 +317,25 @@ pub struct OneClickSetupSummary {
     pub db_user: Option<String>,
     pub auto_installed: bool,
     pub message: String,
+}
+
+impl std::fmt::Debug for OneClickSetupSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OneClickSetupSummary")
+            .field("site_url", &self.site_url)
+            .field("admin_url", &self.admin_url)
+            .field("admin_user", &self.admin_user)
+            .field(
+                "admin_password",
+                &self.admin_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("admin_email", &self.admin_email)
+            .field("db_name", &self.db_name)
+            .field("db_user", &self.db_user)
+            .field("auto_installed", &self.auto_installed)
+            .field("message", &self.message)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,7 +354,7 @@ pub struct WebsiteLiveTestResult {
     pub verified_at: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeployWebsiteRequest {
     #[serde(default)]
@@ -350,6 +403,25 @@ pub struct DeployWebsiteRequest {
     pub git_branch: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_server_engine: Option<WebServerEngineType>,
+}
+
+impl std::fmt::Debug for DeployWebsiteRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeployWebsiteRequest")
+            .field("name", &self.name)
+            .field("framework", &self.framework)
+            .field("domain", &self.domain)
+            .field("aliases", &self.aliases)
+            .field("internal_port", &self.internal_port)
+            .field("working_dir", &self.working_dir)
+            .field("db_engine", &self.db_engine)
+            .field("db_name", &self.db_name)
+            .field("db_user", &self.db_user)
+            .field("db_password", &"[REDACTED]")
+            .field("git_repo_url", &self.git_repo_url)
+            .field("git_branch", &self.git_branch)
+            .finish()
+    }
 }
 
 const fn default_deploy_internal_port() -> u16 {
@@ -743,7 +815,7 @@ pub struct SqlTableSchema {
     pub rows: Vec<BTreeMap<String, serde_json::Value>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SqlDatabase {
     pub id: String,
@@ -763,6 +835,29 @@ pub struct SqlDatabase {
     pub status: String,
     pub created_at: String,
     pub tables: Vec<SqlTableSchema>,
+}
+
+impl std::fmt::Debug for SqlDatabase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqlDatabase")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("engine", &self.engine)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("collation", &self.collation)
+            .field("linked_app_id", &self.linked_app_id)
+            .field("linked_app_name", &self.linked_app_name)
+            .field("size_mb", &self.size_mb)
+            .field("active_connections", &self.active_connections)
+            .field("max_connections", &self.max_connections)
+            .field("status", &self.status)
+            .field("created_at", &self.created_at)
+            .field("tables", &self.tables)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1102,7 +1197,7 @@ pub struct SshAuthorizedKey {
     pub client_hint: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SshGeneratedKeypair {
     pub key_id: String,
@@ -1113,6 +1208,21 @@ pub struct SshGeneratedKeypair {
     pub private_key_pem: String,
     pub vscode_config_snippet: String,
     pub cli_command: String,
+}
+
+impl std::fmt::Debug for SshGeneratedKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshGeneratedKeypair")
+            .field("key_id", &self.key_id)
+            .field("label", &self.label)
+            .field("algorithm", &self.algorithm)
+            .field("fingerprint", &self.fingerprint)
+            .field("public_key_openssh", &self.public_key_openssh)
+            .field("private_key_pem", &"[REDACTED]")
+            .field("vscode_config_snippet", &self.vscode_config_snippet)
+            .field("cli_command", &self.cli_command)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

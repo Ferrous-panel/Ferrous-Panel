@@ -1,66 +1,49 @@
 import { useEffect, useState, useCallback } from 'react';
+import { getCsrfToken, setCsrfToken } from '../services/actixGateway';
 
 export function useAuthSession(onAuthenticatedFetch?: () => void) {
-  const [sessionToken, setSessionToken] = useState<string | null>(() => {
-    return localStorage.getItem('fp_admin_session_token') || null;
-  });
-  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
-    return Boolean(localStorage.getItem('fp_admin_session_token'));
-  });
-  const [currentUser, setCurrentUser] = useState<{ username: string } | null>(
-    () => {
-      const savedUser = localStorage.getItem('fp_admin_user');
-      return savedUser ? { username: savedUser } : null;
-    }
-  );
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
+  const [currentUser, setCurrentUser] = useState<{ username: string } | null>(null);
 
   useEffect(() => {
+    try {
+      window.localStorage.removeItem('fp_admin_session_token');
+      window.localStorage.removeItem('fp_admin_user');
+    } catch {
+      // ignore storage cleanup errors
+    }
+
     let isMounted = true;
     const verifySession = async () => {
-      const token = localStorage.getItem('fp_admin_session_token');
-      if (!token) {
-        if (isMounted) {
-          setIsAuthenticated(false);
-          setCurrentUser(null);
-        }
-        return;
-      }
       try {
         const res = await fetch('/api/auth/session', {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'X-FP-Session': token
-          }
+          credentials: 'same-origin',
+          headers: { 'X-Requested-With': 'FerrousPanel-UI' }
         });
         if (!isMounted) return;
 
         if (res.ok) {
           const data = await res.json();
           if (data && data.authenticated) {
+            setCsrfToken(typeof data.csrfToken === 'string' ? data.csrfToken : null);
+            setSessionToken('cookie-session');
             setIsAuthenticated(true);
             setCurrentUser({
-              username: data.user?.username || localStorage.getItem('fp_admin_user') || 'admin_ferrous'
+              username: data.user?.username || 'admin_ferrous'
             });
             return;
           }
         }
 
-        // Only clear if server explicitly responds with 401 AND unauthorized
         if (res.status === 401) {
-          try {
-            const errData = await res.json();
-            if (errData && errData.expired) {
-              setIsAuthenticated(false);
-              setCurrentUser(null);
-              localStorage.removeItem('fp_admin_session_token');
-              localStorage.removeItem('fp_admin_user');
-            }
-          } catch {
-            // Keep existing session on transient parse error
-          }
+          setCsrfToken(null);
+          setSessionToken(null);
+          setIsAuthenticated(false);
+          setCurrentUser(null);
         }
       } catch {
-        // Network or server reload — keep local session alive
+        // Network or server reload — wait for retry
       }
     };
     verifySession();
@@ -70,10 +53,9 @@ export function useAuthSession(onAuthenticatedFetch?: () => void) {
   }, []);
 
   const handleLoginSuccess = useCallback(
-    (token: string, user: { username: string }) => {
-      localStorage.setItem('fp_admin_session_token', token);
-      localStorage.setItem('fp_admin_user', user.username);
-      setSessionToken(token);
+    (_tokenOrUnused: string, user: { username: string }, csrfToken?: string) => {
+      setCsrfToken(csrfToken || null);
+      setSessionToken('cookie-session');
       setCurrentUser(user);
       setIsAuthenticated(true);
       if (onAuthenticatedFetch) {
@@ -84,33 +66,27 @@ export function useAuthSession(onAuthenticatedFetch?: () => void) {
   );
 
   const handleLogout = useCallback(async () => {
-    const activeToken =
-      sessionToken || localStorage.getItem('fp_admin_session_token');
+    const csrf = getCsrfToken();
     try {
       await fetch('/api/auth/logout', {
         method: 'POST',
         credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
-          ...(activeToken
-            ? {
-                Authorization: `Bearer ${activeToken}`,
-                'X-FP-Session': activeToken
-              }
-            : {})
+          'X-Requested-With': 'FerrousPanel-UI',
+          ...(csrf ? { 'X-CSRF-Token': csrf } : {})
         },
-        body: JSON.stringify({ token: activeToken || null })
+        body: JSON.stringify({})
       });
     } catch {
       // ignore network error during logout
     } finally {
-      localStorage.removeItem('fp_admin_session_token');
-      localStorage.removeItem('fp_admin_user');
+      setCsrfToken(null);
       setSessionToken(null);
       setCurrentUser(null);
       setIsAuthenticated(false);
     }
-  }, [sessionToken]);
+  }, []);
 
   return {
     sessionToken,

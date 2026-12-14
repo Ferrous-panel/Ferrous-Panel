@@ -55,23 +55,20 @@ function normalizeTelemetryPublicIp(data: TelemetryData): TelemetryData {
   return data;
 }
 
-const PANEL_CACHE_KEY = 'fp_panel_state_cache_v1';
-
-function readPanelCache<T>(field: string, fallback: T): T {
-  try {
-    const raw = localStorage.getItem(PANEL_CACHE_KEY);
-    if (!raw) return fallback;
-    const parsed = JSON.parse(raw);
-    return parsed && parsed[field] !== undefined ? (parsed[field] as T) : fallback;
-  } catch {
-    return fallback;
-  }
-}
+const LEGACY_PANEL_CACHE_KEY = 'fp_panel_state_cache_v1';
 
 export function usePanelController(
   activeTab: ActiveTab,
   setActiveTab: (tab: ActiveTab) => void
 ) {
+  useEffect(() => {
+    try {
+      localStorage.removeItem(LEGACY_PANEL_CACHE_KEY);
+    } catch {
+      // ignore storage cleanup errors
+    }
+  }, []);
+
   const [selectedAppId, setSelectedAppIdState] = useState<string | null>(() => {
     try {
       return localStorage.getItem('fp_selected_app_id') || null;
@@ -107,82 +104,21 @@ export function usePanelController(
     useState<number>(0);
 
   const [telemetry, setTelemetry] = useState<TelemetryData | null>(null);
-  const [apps, setApps] = useState<ManagedApp[]>(() =>
-    readPanelCache<ManagedApp[]>('apps', [])
-  );
-  const [phpVersions, setPhpVersions] = useState<PhpVersionInstance[]>(() =>
-    readPanelCache<PhpVersionInstance[]>('phpVersions', [])
-  );
-  const [templates, setTemplates] = useState<OneClickTemplate[]>(() =>
-    readPanelCache<OneClickTemplate[]>('templates', [])
-  );
-  const [packages, setPackages] = useState<ServerPackageItem[]>(() =>
-    readPanelCache<ServerPackageItem[]>('packages', [])
-  );
-  const [sshData, setSshData] = useState<SshPanelData | null>(() =>
-    readPanelCache<SshPanelData | null>('sshData', null)
-  );
-  const [databases, setDatabases] = useState<SqlDatabase[]>(() =>
-    readPanelCache<SqlDatabase[]>('databases', [])
-  );
-  const [mysqlConfig, setMysqlConfig] = useState<MysqlPhpMyAdminConfig | null>(
-    () => readPanelCache<MysqlPhpMyAdminConfig | null>('mysqlConfig', null)
-  );
-  const [mailData, setMailData] = useState<MailServerData | null>(() =>
-    readPanelCache<MailServerData | null>('mailData', null)
-  );
-  const [optimizer, setOptimizer] = useState<SystemOptimizerData | null>(() =>
-    readPanelCache<SystemOptimizerData | null>('optimizer', null)
-  );
+  const [apps, setApps] = useState<ManagedApp[]>([]);
+  const [phpVersions, setPhpVersions] = useState<PhpVersionInstance[]>([]);
+  const [templates, setTemplates] = useState<OneClickTemplate[]>([]);
+  const [packages, setPackages] = useState<ServerPackageItem[]>([]);
+  const [sshData, setSshData] = useState<SshPanelData | null>(null);
+  const [databases, setDatabases] = useState<SqlDatabase[]>([]);
+  const [mysqlConfig, setMysqlConfig] = useState<MysqlPhpMyAdminConfig | null>(null);
+  const [mailData, setMailData] = useState<MailServerData | null>(null);
+  const [optimizer, setOptimizer] = useState<SystemOptimizerData | null>(null);
   const [diagnostics, setDiagnostics] = useState<DiagnosticCheckItem[]>([]);
-  const [cpanel, setCpanel] = useState<CpanelData | null>(() =>
-    readPanelCache<CpanelData | null>('cpanel', null)
-  );
-  const [security, setSecurity] = useState<SecurityData | null>(() =>
-    readPanelCache<SecurityData | null>('security', null)
-  );
-  const [edgeCloud, setEdgeCloud] = useState<EdgeCloudData | null>(() =>
-    readPanelCache<EdgeCloudData | null>('edgeCloud', null)
-  );
+  const [cpanel, setCpanel] = useState<CpanelData | null>(null);
+  const [security, setSecurity] = useState<SecurityData | null>(null);
+  const [edgeCloud, setEdgeCloud] = useState<EdgeCloudData | null>(null);
   const [rustFiles, setRustFiles] = useState<RustSourceFile[]>([]);
   const [refreshing, setRefreshing] = useState<boolean>(false);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(
-        PANEL_CACHE_KEY,
-        JSON.stringify({
-          apps,
-          phpVersions,
-          templates,
-          packages,
-          sshData,
-          databases,
-          mysqlConfig,
-          mailData,
-          optimizer,
-          cpanel,
-          security,
-          edgeCloud
-        })
-      );
-    } catch {
-      // ignore quota errors
-    }
-  }, [
-    apps,
-    phpVersions,
-    templates,
-    packages,
-    sshData,
-    databases,
-    mysqlConfig,
-    mailData,
-    optimizer,
-    cpanel,
-    security,
-    edgeCloud
-  ]);
 
   const fetchTelemetry = useCallback(async () => {
     try {

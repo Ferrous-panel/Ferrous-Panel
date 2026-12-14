@@ -34,12 +34,25 @@ pub const ALLOWED_IPC_ACTIONS: &[&str] = &[
 ];
 
 /// Wire-format request matching `Ferrous-panel/FerrousX/crates/ferrousx-panel/src/api.rs`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct IpcRequest {
     pub action: String,
     pub payload: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_token: Option<String>,
+}
+
+impl std::fmt::Debug for IpcRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IpcRequest")
+            .field("action", &self.action)
+            .field("payload", &self.payload)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 /// Wire-format response matching `Ferrous-panel/FerrousX/crates/ferrousx-panel/src/api.rs`.

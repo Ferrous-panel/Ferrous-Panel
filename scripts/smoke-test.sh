@@ -31,8 +31,21 @@ BLUE='\033[0;34m'
 NC='\033[0m'
 
 PANEL_HOST="${FERROUS_BIND:-127.0.0.1}"
+if [ "${PANEL_HOST}" = "0.0.0.0" ] || [ "${PANEL_HOST}" = "::" ]; then
+  PANEL_HOST="127.0.0.1"
+fi
 PANEL_PORT="${FERROUS_PORT:-8443}"
-PANEL_URL="${PANEL_URL:-http://${PANEL_HOST}:${PANEL_PORT}}"
+PANEL_SCHEME="http"
+CURL_TLS_FLAGS=()
+if [ -n "${PANEL_URL:-}" ]; then
+  case "${PANEL_URL}" in
+    https://*) PANEL_SCHEME="https"; CURL_TLS_FLAGS=(-k) ;;
+  esac
+elif [ -f "/etc/ferrous-panel/ssl/fullchain.pem" ] && [ -f "/etc/ferrous-panel/ssl/privkey.pem" ]; then
+  PANEL_SCHEME="https"
+  CURL_TLS_FLAGS=(-k)
+fi
+PANEL_URL="${PANEL_URL:-${PANEL_SCHEME}://${PANEL_HOST}:${PANEL_PORT}}"
 DATA_DIR="${FERROUS_DATA_DIR:-/var/lib/ferrous-panel}"
 WWWROOT="${FERROUS_WWWROOT:-/www/wwwroot}"
 ADMIN_USER="${FERROUS_ADMIN_USER:-admin_ferrous}"
@@ -74,7 +87,7 @@ info_msg() {
 
 cleanup() {
   if [ -n "${SMOKE_APP_ID}" ] && [ -n "${AUTH_TOKEN:-}" ]; then
-    curl -sS -X DELETE "${PANEL_URL}/api/apps/${SMOKE_APP_ID}" \
+    curl "${CURL_TLS_FLAGS[@]}" -sS -X DELETE "${PANEL_URL}/api/apps/${SMOKE_APP_ID}" \
       -H "Authorization: Bearer ${AUTH_TOKEN}" >/dev/null 2>&1 || true
   fi
   if command -v mysql >/dev/null 2>&1; then
@@ -96,8 +109,14 @@ echo -e "${BOLD}  FerrousPanel — Ubuntu 24.04 End-to-End Smoke & Security Veri
 echo -e "${BOLD}==============================================================================${NC}"
 
 AUTH_TOKEN=""
-if ! curl -fsS "${PANEL_URL}/api/health" >/dev/null 2>&1; then
-  if [ -x "${PANEL_BIN}" ]; then
+if ! curl "${CURL_TLS_FLAGS[@]}" -fsS "${PANEL_URL}/api/health" >/dev/null 2>&1; then
+  if curl -kfsS "https://${PANEL_HOST}:${PANEL_PORT}/api/health" >/dev/null 2>&1; then
+    PANEL_URL="https://${PANEL_HOST}:${PANEL_PORT}"
+    CURL_TLS_FLAGS=(-k)
+  elif curl -fsS "http://${PANEL_HOST}:${PANEL_PORT}/api/health" >/dev/null 2>&1; then
+    PANEL_URL="http://${PANEL_HOST}:${PANEL_PORT}"
+    CURL_TLS_FLAGS=()
+  elif [ -x "${PANEL_BIN}" ]; then
     info_msg "Starting local ferrous-panel daemon on ${PANEL_HOST}:${PANEL_PORT}..."
     mkdir -p "${DATA_DIR}" "${WWWROOT}" /www/acme
     FERROUS_MODE=production "${PANEL_BIN}" --bind "${PANEL_HOST}" --port "${PANEL_PORT}" \
@@ -105,12 +124,16 @@ if ! curl -fsS "${PANEL_URL}/api/health" >/dev/null 2>&1; then
       --admin-username "${ADMIN_USER}" serve >/tmp/ferrous-panel-smoke.log 2>&1 &
     SPAWNED_PANEL_PID=$!
     for _ in $(seq 1 25); do
-      if curl -fsS "${PANEL_URL}/api/health" >/dev/null 2>&1; then
+      if curl "${CURL_TLS_FLAGS[@]}" -fsS "${PANEL_URL}/api/health" >/dev/null 2>&1; then
         break
       fi
       sleep 0.2
     done
   fi
+fi
+
+if [ "${#CURL_TLS_FLAGS[@]}" -gt 0 ]; then
+  curl() { command curl "${CURL_TLS_FLAGS[@]}" "$@"; }
 fi
 
 # ==============================================================================

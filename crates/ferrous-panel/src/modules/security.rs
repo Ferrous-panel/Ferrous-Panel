@@ -10,7 +10,6 @@ use crate::system::validate::PortOrRange;
 use crate::webserver::CommandExecutor;
 use chrono::Utc;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
@@ -620,7 +619,6 @@ pub async fn toggle_hardening(
     Ok(list_hardening(executor).await)
 }
 
-const KV_UFW_DISABLED: &str = "security.ufw_disabled_ids";
 const KV_ANTI_DDOS: &str = "security.anti_ddos_shield";
 
 fn read_proc_u64(path: &str) -> Option<u64> {
@@ -692,8 +690,8 @@ fn default_anti_ddos_shield() -> AntiDdosShieldState {
                 category: "SQLi".to_string(),
                 threat_type: "SQL Injection / Auth Bypass".to_string(),
                 blocked_count: 0,
-                enabled: true,
-                description: "Blocks UNION SELECT, tautology payloads, and stacked SQL queries before upstream dispatch.".to_string(),
+                enabled: false,
+                description: "[Chưa triển khai] Mô tả rule mẫu; hệ thống chưa bật engine kiểm tra WAF L7 nội tuyến.".to_string(),
             },
             WafRuleItem {
                 id: "waf-xss-941100".to_string(),
@@ -702,8 +700,8 @@ fn default_anti_ddos_shield() -> AntiDdosShieldState {
                 category: "XSS".to_string(),
                 threat_type: "Reflected & Stored XSS".to_string(),
                 blocked_count: 0,
-                enabled: true,
-                description: "Inspects query strings, headers, and JSON bodies for inline JS event handlers and script vectors.".to_string(),
+                enabled: false,
+                description: "[Chưa triển khai] Mô tả rule mẫu; hệ thống chưa bật engine kiểm tra WAF L7 nội tuyến.".to_string(),
             },
             WafRuleItem {
                 id: "waf-rce-932100".to_string(),
@@ -712,8 +710,8 @@ fn default_anti_ddos_shield() -> AntiDdosShieldState {
                 category: "RCE".to_string(),
                 threat_type: "POSIX Shell / Subshell Injection".to_string(),
                 blocked_count: 0,
-                enabled: true,
-                description: "Rejects request parameters attempting command substitution, pipe chaining, or /bin/sh payloads.".to_string(),
+                enabled: false,
+                description: "[Chưa triển khai] Mô tả rule mẫu; hệ thống chưa bật engine kiểm tra WAF L7 nội tuyến.".to_string(),
             },
             WafRuleItem {
                 id: "waf-lfi-930100".to_string(),
@@ -722,8 +720,8 @@ fn default_anti_ddos_shield() -> AntiDdosShieldState {
                 category: "PathTraversal".to_string(),
                 threat_type: "LFI / Arbitrary File Read".to_string(),
                 blocked_count: 0,
-                enabled: true,
-                description: "Drops URLs containing encoded '../', '/.git/', '/.env', or sensitive system path probes.".to_string(),
+                enabled: false,
+                description: "[Chưa triển khai] Mô tả rule mẫu; hệ thống chưa bật engine kiểm tra WAF L7 nội tuyến.".to_string(),
             },
         ],
     }
@@ -804,16 +802,12 @@ pub async fn set_ddos_mode(
 }
 
 pub fn toggle_waf_rule(
-    store: &ModuleStore,
-    id: &str,
+    _store: &ModuleStore,
+    _id: &str,
 ) -> Result<AntiDdosShieldState, PanelError> {
-    let mut shield = load_anti_ddos_shield(store)?;
-    let Some(rule) = shield.waf_rules.iter_mut().find(|r| r.id == id || r.code == id) else {
-        return Err(PanelError::NotFound(format!("WAF rule '{id}' not found")));
-    };
-    rule.enabled = !rule.enabled;
-    store.put_json(KV_ANTI_DDOS, &shield)?;
-    Ok(shield)
+    Err(PanelError::NotImplemented(
+        "Chưa triển khai: bật/tắt quy tắc WAF L7 trực tiếp chưa được hỗ trợ ở tầng packet/proxy; vui lòng dùng UFW hoặc Fail2ban.",
+    ))
 }
 
 fn scan_dir_streaming(
@@ -883,30 +877,13 @@ pub fn run_fim_scan(
 }
 
 pub async fn toggle_ufw_rule(
-    store: &ModuleStore,
-    executor: &dyn CommandExecutor,
-    id: &str,
+    _store: &ModuleStore,
+    _executor: &dyn CommandExecutor,
+    _id: &str,
 ) -> Result<Vec<UfwRule>, PanelError> {
-    let mut disabled = store
-        .get_json::<BTreeSet<String>>(KV_UFW_DISABLED)?
-        .unwrap_or_default();
-    let clean_id = id.trim().to_string();
-    if !disabled.remove(&clean_id) {
-        disabled.insert(clean_id);
-    }
-    store.put_json(KV_UFW_DISABLED, &disabled)?;
-
-    let mut rules = match list_ufw_rules(executor).await {
-        Ok(r) => r,
-        Err(PanelError::Conflict(_)) => Vec::new(),
-        Err(err) => return Err(err),
-    };
-    for rule in &mut rules {
-        if disabled.contains(&rule.id) {
-            rule.enabled = false;
-        }
-    }
-    Ok(rules)
+    Err(PanelError::NotImplemented(
+        "Chưa triển khai: UFW không hỗ trợ tắt tạm quy tắc đơn lẻ mà chỉ hỗ trợ thêm hoặc xoá quy tắc thật.",
+    ))
 }
 
 /// Loads real security overview (`ufw`, `fail2ban-client`, `sysctl`, kernel netstat counters, and FIM state).
@@ -914,19 +891,11 @@ pub async fn load_security_overview(
     store: &ModuleStore,
     executor: &dyn CommandExecutor,
 ) -> Result<SecurityData, PanelError> {
-    let disabled = store
-        .get_json::<BTreeSet<String>>(KV_UFW_DISABLED)?
-        .unwrap_or_default();
-    let mut ufw_rules = match list_ufw_rules(executor).await {
+    let ufw_rules = match list_ufw_rules(executor).await {
         Ok(rules) => rules,
         Err(PanelError::Conflict(_)) => Vec::new(),
         Err(err) => return Err(err),
     };
-    for rule in &mut ufw_rules {
-        if disabled.contains(&rule.id) {
-            rule.enabled = false;
-        }
-    }
     let fail2ban_jails = match list_fail2ban_jails(executor).await {
         Ok(jails) => jails,
         Err(PanelError::Conflict(_)) => Vec::new(),

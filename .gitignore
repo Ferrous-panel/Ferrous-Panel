@@ -1,5 +1,6 @@
-# Node & Frontend dependencies (dist/ is kept tracked so Cargo embeds UI without Node on VPS)
+# Node & Frontend dependencies (dist/ and node_modules/ excluded from VCS; Pure-Rust UI embedded in binary)
 node_modules/
+dist/
 build/
 coverage/
 
@@ -17,6 +18,7 @@ target/
 
 # Environment & Secrets
 .env
+*.env
 .env.local
 .env.*.local
 !scripts/panel.env.example
@@ -24,6 +26,11 @@ target/
 *.pem
 *.key
 *.crt
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
 
 # System & Editor files
 .DS_Store

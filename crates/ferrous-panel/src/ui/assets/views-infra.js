@@ -1130,7 +1130,7 @@ export async function renderEdgePolyglot(container) {
         <button type="button" class="btn btn-sm" id="edge-add-oci" ${capDisabledAttr('edge_cloud_oci')}>Chạy OCI Container</button>
         <button type="button" class="btn btn-sm" id="edge-add-wg" ${capDisabledAttr('edge_cloud_wireguard')}>Thêm WireGuard Peer</button>
         <button type="button" class="btn btn-sm" id="edge-add-snap">Tạo BLAKE3 Snapshot</button>
-        <button type="button" class="btn btn-sm btn-primary" id="edge-compile-ffi" ${capDisabledAttr('polyglot_ffi')}>Biên dịch FFI (.so)</button>
+        <button type="button" class="btn btn-sm btn-primary" id="edge-compile-ffi" ${capDisabledAttr('polyglot_ffi')} title="Chưa triển khai sandbox an toàn cho trình biên dịch host (HTTP 501)">Biên dịch FFI (.so) · Chưa triển khai</button>
       </div>
     </div>
 

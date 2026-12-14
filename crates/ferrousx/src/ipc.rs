@@ -36,13 +36,26 @@ pub enum AdminRole {
 }
 
 /// Wire-format JSON request sent over `/run/ferrousx/panel-admin.sock`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct IpcRequest {
     pub action: String,
     #[serde(default)]
     pub payload: serde_json::Value,
     #[serde(default)]
     pub auth_token: Option<String>,
+}
+
+impl std::fmt::Debug for IpcRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IpcRequest")
+            .field("action", &self.action)
+            .field("payload", &self.payload)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 /// Wire-format JSON response returned over `/run/ferrousx/panel-admin.sock`.
