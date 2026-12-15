@@ -932,3 +932,79 @@ pub async fn clear_app_logs(
     )?;
     Ok(HttpResponse::Ok().json(cleared))
 }
+
+/// `GET /api/apps/{id}/cms/health` — probes a managed FerrousCMS site's loopback `/healthz` endpoint.
+pub async fn get_app_cms_health(
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+) -> Result<HttpResponse, PanelError> {
+    state.telemetry.record_request();
+    let _conn_guard = state.telemetry.connection_guard();
+
+    let id = path.into_inner();
+    let report =
+        crate::modules::ferrous_cms::probe_ferrous_cms_health(&id, &state.modules).await?;
+    Ok(HttpResponse::Ok().json(report))
+}
+
+/// `POST /api/apps/{id}/cms/backup` — creates a SHA-256 verified `.tar.zst` backup via `ferrous-cms backup`.
+pub async fn post_app_cms_backup(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+) -> Result<HttpResponse, PanelError> {
+    state.telemetry.record_request();
+    let _conn_guard = state.telemetry.connection_guard();
+
+    let id = path.into_inner();
+    let result = crate::modules::ferrous_cms::backup_ferrous_cms_site(
+        &id,
+        &state.modules,
+        &state.config,
+        &state.webserver,
+    )
+    .await?;
+
+    let (actor, ip) = actor_and_ip(&req);
+    state.auth_store.append_audit_log(
+        Some(&actor),
+        &ip,
+        "app.cms.backup",
+        &format!(
+            "id={id} domain={} file={} sizeMb={}",
+            result.domain, result.filename, result.size_mb
+        ),
+    )?;
+    Ok(HttpResponse::Ok().json(result))
+}
+
+/// `POST /api/apps/{id}/cms/update` — runs `ferrous-cms migrate`, restarts the isolated systemd unit, and probes `/healthz`.
+pub async fn post_app_cms_update(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+) -> Result<HttpResponse, PanelError> {
+    state.telemetry.record_request();
+    let _conn_guard = state.telemetry.connection_guard();
+
+    let id = path.into_inner();
+    let result = crate::modules::ferrous_cms::update_ferrous_cms_site(
+        &id,
+        &state.modules,
+        &state.config,
+        &state.webserver,
+    )
+    .await?;
+
+    let (actor, ip) = actor_and_ip(&req);
+    state.auth_store.append_audit_log(
+        Some(&actor),
+        &ip,
+        "app.cms.update",
+        &format!(
+            "id={id} domain={} version={} healthy={}",
+            result.domain, result.new_version, result.healthy
+        ),
+    )?;
+    Ok(HttpResponse::Ok().json(result))
+}

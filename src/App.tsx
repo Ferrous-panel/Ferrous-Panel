@@ -315,6 +315,9 @@ export default function App() {
                   onTestWebsiteHttp={controller.handleTestWebsiteHttp}
                   onRenewSsl={controller.handleRenewSsl}
                   onDeleteWebsite={controller.handleDeleteWebsite}
+                  onCmsHealth={controller.handleCmsHealth}
+                  onCmsBackup={controller.handleCmsBackup}
+                  onCmsUpdate={controller.handleCmsUpdate}
                   onOpenDeployModal={() => setIsDeployModalOpen(true)}
                 />
               )}

@@ -104,6 +104,8 @@ curl -fsSL https://raw.githubusercontent.com/Ferrous-panel/Ferrous-Panel/main/un
    - Live `ufw status numbered` management with anti-lockout guard for active SSH/Panel ports, Fail2ban ban/unban, OpenSSH `sshd -t` validation + rollback, Ed25519 keygen, and read-only WebSSH allowlist.
 8. **Multi-PHP FPM, Mail Server (Postfix/Dovecot), Optimizer, Cron & Zstd Backups**
    - Multi-PHP (`8.4/8.3/8.2/8.1/7.4`), OpenSSL RSA-2048 DKIM (`0600`) + live `dig` SPF/DKIM/DMARC verification, allowlisted `sysctl` optimizer with rollback, allowlisted `crontab` management, and SHA-256 verified `.tar.zst` backups.
+9. **FerrousCMS 1-Click Integration (`tpl-ferrous-cms`, `pkg-ferrous-cms`, `/api/apps/{id}/cms/*`)**
+   - Provisions **[FerrousCMS](https://github.com/Ferrous-panel/FerrousCMS)** (`news`, `shop` with VietQR, `company`, `portfolio`) with a dedicated non-root Linux system user per site (`fcms_<slug>`), hardened `ProtectSystem=strict` systemd unit, PostgreSQL 17 or SQLite 3 WAL (`DATABASE_URL` isolated in `0600` `EnvironmentFile`, initial admin password passed strictly via STDIN), selectable **FerrousX** or **Nginx 1.26** reverse proxy + SSL, plus live `/healthz` probe, SHA-256 `.tar.zst` backup, migration/update, and clean uninstall.
 
 ---
 

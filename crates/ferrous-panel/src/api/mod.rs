@@ -90,6 +90,9 @@ fn register_p5_real_routes(cfg: &mut web::ServiceConfig) {
         .route("/apps/{id}/vhost", web::put().to(apps::save_app_vhost))
         .route("/apps/{id}/logs", web::get().to(apps::get_app_logs))
         .route("/apps/{id}/logs", web::delete().to(apps::clear_app_logs))
+        .route("/apps/{id}/cms/health", web::get().to(apps::get_app_cms_health))
+        .route("/apps/{id}/cms/backup", web::post().to(apps::post_app_cms_backup))
+        .route("/apps/{id}/cms/update", web::post().to(apps::post_app_cms_update))
         .route("/apps/{id}", web::delete().to(apps::delete_app))
         .route("/nginx/validate", web::post().to(apps::validate_nginx))
         // Linux SysOps: Pure-Rust /proc Processes, ss Ports, df Disks, Systemd Units/Journal, Swap & Sysctl

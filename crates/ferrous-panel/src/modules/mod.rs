@@ -4,6 +4,7 @@ pub mod cpanel;
 pub mod databases;
 pub mod default_pages;
 pub mod extended;
+pub mod ferrous_cms;
 pub mod files;
 pub mod jobs;
 pub mod security;

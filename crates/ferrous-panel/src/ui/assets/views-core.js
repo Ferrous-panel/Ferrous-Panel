@@ -401,6 +401,7 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
         const siteUrl = `${a.sslEnabled ? 'https' : 'http'}://${a.domain}`;
         const showPort = !isStaticOrPhpFramework(a.framework) && Number(a.internalPort) > 0;
         const aliasCount = Array.isArray(a.aliases) ? a.aliases.length : 0;
+        const isFcms = a.cmsKind === 'ferrous-cms';
         const sslBadgeCls = a.sslEnabled ? 'badge badge-ok' : 'badge badge-muted';
         const sslBadgeLabel = a.sslEnabled
           ? (a.forceHttps ? 'HTTPS · 301' : 'HTTPS')
@@ -410,6 +411,8 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
             <td>
               <div class="row" style="gap:7px;flex-wrap:wrap">
                 <a href="${esc(siteUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--text);font-weight:700;text-decoration:none">${esc(a.domain)} ↗</a>
+                ${isFcms ? `<span class="badge badge-ok">FerrousCMS</span>` : ''}
+                ${a.systemUser ? `<span class="badge badge-muted mono" title="${esc(t('Chạy tách biệt bằng user Linux riêng (không chạy root)', 'Isolated dedicated Linux user (non-root)'))}">uid:${esc(a.systemUser)}</span>` : ''}
                 ${aliasCount > 0 ? `<span class="badge badge-muted" title="${esc(a.aliases.join(', '))}">+${aliasCount} alias</span>` : ''}
               </div>
               <div class="meta-line" style="margin-top:2px">
@@ -436,7 +439,8 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
             <td class="right">
               <div class="row" style="justify-content:flex-end;gap:5px;flex-wrap:nowrap">
                 <button type="button" class="btn btn-sm" data-app-files="${esc(a.id)}">${esc(t('Tệp', 'Files'))}</button>
-                ${!isReverseProxyFramework(a.framework) ? `<button type="button" class="btn btn-sm" data-app-zeronode="${esc(a.id)}" title="${esc(t('Kiểm tra & Build mã nguồn bằng Bun + Tailwind Oxide (Zero-Node)', 'Inspect & Build app source with Bun + Tailwind Oxide (Zero-Node)'))}">⚡ Zero-Node</button>` : ''}
+                ${isFcms ? `<button type="button" class="btn btn-sm btn-primary" data-app-cms="${esc(a.id)}" title="${esc(t('Trạng thái /healthz, Sao lưu .tar.zst và Cập nhật Migrate FerrousCMS', 'FerrousCMS /healthz status, .tar.zst backup, and migration update'))}">CMS</button>` : ''}
+                ${!isFcms && !isReverseProxyFramework(a.framework) ? `<button type="button" class="btn btn-sm" data-app-zeronode="${esc(a.id)}" title="${esc(t('Kiểm tra & Build mã nguồn bằng Bun + Tailwind Oxide (Zero-Node)', 'Inspect & Build app source with Bun + Tailwind Oxide (Zero-Node)'))}">⚡ Zero-Node</button>` : ''}
                 ${dbTool ? `<a class="btn btn-sm" href="${esc(dbTool.href)}" target="_blank" rel="noopener noreferrer">${esc(dbTool.label)}</a>` : ''}
                 <button type="button" class="btn btn-sm ${a.sslEnabled ? '' : 'btn-primary'}" data-app-ssl="${esc(a.id)}">SSL</button>
                 <button type="button" class="btn btn-sm" data-app-settings="${esc(a.id)}">${esc(t('Cài đặt', 'Settings'))}</button>
@@ -500,6 +504,13 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
       });
     });
 
+    tbodyEl.querySelectorAll('[data-app-cms]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const appItem = appList.find((x) => x.id === btn.dataset.appCms);
+        if (appItem) openFerrousCmsModal(appItem, () => renderApps(container));
+      });
+    });
+
     tbodyEl.querySelectorAll('[data-app-zeronode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const appItem = appList.find((x) => x.id === btn.dataset.appZeronode);
@@ -543,6 +554,21 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
             onClick: () => runHttpProbe(appItem),
           },
         ];
+
+        if (appItem.cmsKind === 'ferrous-cms') {
+          menuItems.push({ sep: true });
+          menuItems.push(
+            {
+              label: t('Mở quản trị FerrousCMS (/admin) ↗', 'Open FerrousCMS Admin (/admin) ↗'),
+              onClick: () => window.open(`${siteUrl}/admin`, '_blank', 'noopener,noreferrer'),
+            },
+            {
+              label: t('FerrousCMS: Health, Backup & Update', 'FerrousCMS: Health, Backup & Update'),
+              hint: appItem.systemUser || 'fcms',
+              onClick: () => openFerrousCmsModal(appItem, () => renderApps(container)),
+            },
+          );
+        }
 
         if (hasDaemon) {
           menuItems.push({ sep: true });
@@ -693,45 +719,79 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
       btn.addEventListener('click', () => {
         const requiresDb = btn.dataset.ocDb && btn.dataset.ocDb !== 'None' ? btn.dataset.ocDb : '';
         const isWp = btn.dataset.ocDeploy === 'tpl-wordpress-fpm';
+        const isFcms = btn.dataset.ocDeploy === 'tpl-ferrous-cms';
+        const hasAdminFields = isWp || isFcms;
         openModal(`Triển khai 1-Click: ${btn.dataset.ocName}`, `
           <form id="oc-form">
             <div id="oc-form-err"></div>
             <div class="field">
               <label for="oc-domain">Tên miền triển khai</label>
-              <input class="input mono" id="oc-domain" name="domain" inputmode="url" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="blog.example.com" required />
+              <input class="input mono" id="oc-domain" name="domain" inputmode="url" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="${isFcms ? 'news.example.vn' : 'blog.example.com'}" required />
             </div>
             <div class="field">
               <label for="oc-title">Tiêu đề trang</label>
-              <input class="input" id="oc-title" name="siteTitle" value="${esc(btn.dataset.ocName)}" />
+              <input class="input" id="oc-title" name="siteTitle" value="${esc(isFcms ? 'FerrousCMS Site' : btn.dataset.ocName)}" />
             </div>
+            ${
+              isFcms
+                ? `<div class="form-grid">
+                    <div class="field">
+                      <label for="oc-cms-profile">Loại trang (CMS Profile)</label>
+                      <select class="select" id="oc-cms-profile" name="cmsProfile">
+                        <option value="news">News &amp; Blog (Tin tức, RSS, Sitemap)</option>
+                        <option value="shop">Online Shop (Giỏ hàng, Đơn hàng, VietQR)</option>
+                        <option value="company">Company Landing (Hero, Bảng giá, FAQ, Liên hệ)</option>
+                        <option value="portfolio">Portfolio (Dự án, Gallery, Case Study)</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="oc-web-engine">Web Server Reverse Proxy</label>
+                      <select class="select" id="oc-web-engine" name="webServerEngine">
+                        <option value="FerrousX (Rust Web Server)">FerrousX (Pure-Rust HTTP/2 + TLS)</option>
+                        <option value="Nginx 1.26">Nginx 1.26</option>
+                      </select>
+                    </div>
+                  </div>`
+                : `<div class="field">
+                    <label for="oc-web-engine">Web Server Engine</label>
+                    <select class="select" id="oc-web-engine" name="webServerEngine">
+                      <option value="FerrousX (Rust Web Server)">FerrousX (Pure-Rust Web Server)</option>
+                      <option value="Nginx 1.26">Nginx 1.26</option>
+                    </select>
+                  </div>`
+            }
             <div class="field">
               <label for="oc-email">Email quản trị (dùng cho SSL / Admin Website)</label>
               <input class="input" id="oc-email" name="adminEmail" type="email" inputmode="email" autocapitalize="none" placeholder="admin@example.com" />
             </div>
             ${
-              isWp
+              hasAdminFields
                 ? `<div class="form-grid">
                     <div class="field">
-                      <label for="oc-admin-user">Tài khoản Admin WordPress</label>
+                      <label for="oc-admin-user">Tài khoản Admin ${isFcms ? 'FerrousCMS' : 'WordPress'}</label>
                       <input class="input mono" id="oc-admin-user" name="adminUser" value="admin" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="admin" />
                     </div>
                     <div class="field">
-                      <label for="oc-admin-pass">Mật khẩu Admin WordPress (để trống = tự sinh bảo mật)</label>
-                      <input class="input mono" id="oc-admin-pass" name="adminPassword" type="password" placeholder="Tự động tạo mật khẩu mạnh 16 ký tự" />
+                      <label for="oc-admin-pass">Mật khẩu Admin (để trống = tự sinh bảo mật${isFcms ? ', ≥ 10 ký tự' : ''})</label>
+                      <input class="input mono" id="oc-admin-pass" name="adminPassword" type="password" placeholder="${isFcms ? 'Tự sinh mật khẩu mạnh 18 ký tự' : 'Tự động tạo mật khẩu mạnh 16 ký tự'}" />
                     </div>
                   </div>`
                 : ''
             }
-            <div class="field">
-              <label for="oc-source-url">URL nguồn tài nguyên bên ngoài (tùy chọn: .git / .tar.gz / .zip)</label>
-              <input class="input" id="oc-source-url" name="sourceUrl" inputmode="url" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="https://... (để trống để dùng nguồn chuẩn của mẫu)" />
-            </div>
+            ${
+              isFcms
+                ? ''
+                : `<div class="field">
+                    <label for="oc-source-url">URL nguồn tài nguyên bên ngoài (tùy chọn: .git / .tar.gz / .zip)</label>
+                    <input class="input" id="oc-source-url" name="sourceUrl" inputmode="url" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="https://... (để trống để dùng nguồn chuẩn của mẫu)" />
+                  </div>`
+            }
             ${
               requiresDb
                 ? `<div class="field">
                     <label class="checkbox-row">
                       <input type="checkbox" name="createDb" checked />
-                      <span>Tự động tạo cơ sở dữ liệu (${esc(requiresDb)}), cấu hình kết nối${isWp ? ' &amp; tự động cài đặt hoàn chỉnh WordPress (bảng CSDL + Admin)' : ''}</span>
+                      <span>Tự động tạo cơ sở dữ liệu (${esc(requiresDb)}), cấu hình kết nối${isWp ? ' &amp; tự động cài đặt hoàn chỉnh WordPress (bảng CSDL + Admin)' : isFcms ? ' (bỏ chọn để dùng SQLite 3 WAL nhẹ tại chỗ)' : ''}</span>
                     </label>
                   </div>`
                 : ''
@@ -739,7 +799,7 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
             <div class="field">
               <label class="checkbox-row">
                 <input type="checkbox" name="autoInstallDeps" checked />
-                <span>Tự động nạp tài nguyên &amp; runtime từ bên ngoài (PHP-FPM, MariaDB/PostgreSQL, Bun, Tailwind, Cargo, Git nếu máy chủ chưa cài)</span>
+                <span>Tự động nạp tài nguyên &amp; runtime từ bên ngoài (${isFcms ? 'binary FerrousCMS &amp; PostgreSQL 17 nếu chưa có' : 'PHP-FPM, MariaDB/PostgreSQL, Bun, Tailwind, Cargo, Git nếu máy chủ chưa cài'})</span>
               </label>
             </div>
             <div class="field">
@@ -776,11 +836,15 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
                 const sourceUrl = String(fd.get('sourceUrl') || '').trim();
                 const adminUser = String(fd.get('adminUser') || '').trim();
                 const adminPassword = String(fd.get('adminPassword') || '').trim();
+                const cmsProfile = String(fd.get('cmsProfile') || '').trim();
+                const webServerEngine = String(fd.get('webServerEngine') || '').trim();
                 if (progNote) {
                   progNote.style.display = 'block';
-                  progNote.textContent = autoInstallDeps
-                    ? 'Đang tự động nạp tài nguyên/runtime, tạo CSDL và cài đặt hoàn chỉnh website (có thể mất 30–90 giây ở lần đầu)...'
-                    : 'Đang triển khai và cài đặt hoàn chỉnh ứng dụng...';
+                  progNote.textContent = isFcms
+                    ? 'Đang tạo user Linux tách biệt (fcms_<slug>), cấu hình systemd + reverse proxy, CSDL và khởi tạo FerrousCMS...'
+                    : autoInstallDeps
+                      ? 'Đang tự động nạp tài nguyên/runtime, tạo CSDL và cài đặt hoàn chỉnh website (có thể mất 30–90 giây ở lần đầu)...'
+                      : 'Đang triển khai và cài đặt hoàn chỉnh ứng dụng...';
                 }
                 try {
                   const created = await api('POST', '/api/oneclick/deploy', {
@@ -792,14 +856,17 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
                     adminPassword: adminPassword || undefined,
                     enableSsl: fd.get('enableSsl') === 'on',
                     createDb: requiresDb ? fd.get('createDb') === 'on' : false,
+                    webServerEngine: webServerEngine || undefined,
                     autoInstallDeps,
                     sourceUrl: sourceUrl || undefined,
+                    cmsProfile: cmsProfile || undefined,
                   }, { timeoutMs: 240000, keepAlive: true });
                   closeModal({ force: true });
                   toast(`Đã triển khai 1-Click ${btn.dataset.ocName} cho ${domain}.`);
                   await renderApps(container);
                   if (created?.setupSummary) {
                     const s = created.setupSummary;
+                    const adminTitle = isFcms ? 'FerrousCMS Admin' : 'WP-Admin';
                     openModal(`Hoàn tất cài đặt Website: ${domain}`, `
                       <div class="${s.autoInstalled ? 'alert-ok' : 'alert-warn'}" style="margin-bottom:14px">
                         ${esc(s.message || 'Triển khai hoàn tất.')}
@@ -810,7 +877,7 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
                           <span class="kv-value mono"><a href="${esc(s.siteUrl)}" target="_blank" rel="noopener noreferrer">${esc(s.siteUrl)}</a></span>
                         </div>
                         <div class="kv-item">
-                          <span class="kv-label">Trang Quản trị (WP-Admin)</span>
+                          <span class="kv-label">Trang Quản trị (${esc(adminTitle)})</span>
                           <span class="kv-value mono"><a href="${esc(s.adminUrl)}" target="_blank" rel="noopener noreferrer">${esc(s.adminUrl)}</a></span>
                         </div>
                         <div class="kv-item">
@@ -826,13 +893,13 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
                           <span class="kv-value mono">${esc(s.adminEmail || '—')}</span>
                         </div>
                         <div class="kv-item">
-                          <span class="kv-label">Cơ sở dữ liệu MariaDB</span>
-                          <span class="kv-value mono">${esc(s.dbName || '—')} (user: ${esc(s.dbUser || '—')})</span>
+                          <span class="kv-label">Cơ sở dữ liệu &amp; Cô lập</span>
+                          <span class="kv-value mono">${esc(s.dbName || '—')} (user: ${esc(s.dbUser || '—')})${created.systemUser ? ` · Linux UID: ${esc(created.systemUser)}` : ''}</span>
                         </div>
                       </div>
                       <div class="row" style="justify-content:flex-end;gap:10px">
                         <a class="btn" href="${esc(s.siteUrl)}" target="_blank" rel="noopener noreferrer">Mở Website</a>
-                        <a class="btn btn-primary" href="${esc(s.adminUrl)}" target="_blank" rel="noopener noreferrer">Đăng nhập WP-Admin</a>
+                        <a class="btn btn-primary" href="${esc(s.adminUrl)}" target="_blank" rel="noopener noreferrer">Đăng nhập ${esc(adminTitle)}</a>
                       </div>
                     `);
                   }
@@ -853,6 +920,127 @@ export async function renderApps(container, renderSeq = state.renderSeq) {
   }
 
   draw();
+}
+
+function openFerrousCmsModal(app, onRefresh) {
+  const siteUrl = `${app.sslEnabled ? 'https' : 'http'}://${app.domain}`;
+  openModal(`FerrousCMS Manager — ${app.domain}`, `
+    <div id="fcms-modal-body">
+      <div class="muted" style="font-size:12px;margin-bottom:12px">
+        ${esc(t('Đang kiểm tra /healthz trên cổng nội bộ', 'Probing /healthz on internal loopback'))} 127.0.0.1:${esc(app.internalPort)}…
+      </div>
+    </div>
+  `, {
+    onMount(body) {
+      const mount = body.querySelector('#fcms-modal-body');
+      let lastBackup = null;
+      let lastUpdate = null;
+
+      async function loadHealth() {
+        let health = null;
+        try {
+          health = await api('GET', `/api/apps/${encodeURIComponent(app.id)}/cms/health`);
+        } catch (err) {
+          health = { reachable: false, status: 'error', error: err.message };
+        }
+        render(health);
+      }
+
+      function render(health) {
+        if (!mount) return;
+        const ok = Boolean(health?.reachable && health?.status === 'ok');
+        const modules = Array.isArray(health?.activeModules) && health.activeModules.length
+          ? health.activeModules.join(', ')
+          : '—';
+        mount.innerHTML = `
+          <div class="${ok ? 'alert-ok' : 'alert-warn'}" style="margin-bottom:14px">
+            <strong>${ok ? 'FerrousCMS Healthy (/healthz OK)' : 'FerrousCMS chưa phản hồi /healthz'}</strong>
+            ${health?.error ? `<div class="mono" style="font-size:12px;margin-top:4px">${esc(health.error)}</div>` : ''}
+          </div>
+          <div class="kv-grid" style="margin-bottom:14px">
+            <div class="kv-item">
+              <span class="kv-label">Linux User (Isolated)</span>
+              <span class="kv-value mono">${esc(health?.systemUser || app.systemUser || 'fcms')}</span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">Loopback / Engine</span>
+              <span class="kv-value mono">127.0.0.1:${esc(app.internalPort)} · ${esc(app.webServerEngine || 'FerrousX')}</span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">Phiên bản / DB Driver</span>
+              <span class="kv-value mono">${esc(health?.version || app.runtimeVersion || '—')} · ${esc(health?.dbDriver || '—')}</span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">Theme / Modules</span>
+              <span class="kv-value mono">${esc(health?.activeTheme || '—')} · ${esc(modules)}</span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">Uptime / Installed</span>
+              <span class="kv-value mono">${esc(health?.uptimeSeconds ?? 0)}s · installed=${esc(String(Boolean(health?.installed)))}</span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">Systemd Unit</span>
+              <span class="kv-value mono">${esc(app.systemdUnit || '—')}</span>
+            </div>
+          </div>
+
+          <div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:14px">
+            <button type="button" class="btn btn-sm" id="fcms-health-btn">↻ ${esc(t('Kiểm tra /healthz', 'Probe /healthz'))}</button>
+            <button type="button" class="btn btn-sm btn-primary" id="fcms-backup-btn">${esc(t('Sao lưu .tar.zst (SHA-256)', 'Backup .tar.zst (SHA-256)'))}</button>
+            <button type="button" class="btn btn-sm" id="fcms-update-btn">${esc(t('Cập nhật & Migrate CSDL', 'Update & Run Migrations'))}</button>
+            <a class="btn btn-sm" href="${esc(siteUrl)}/admin" target="_blank" rel="noopener noreferrer">${esc(t('Mở CMS Admin ↗', 'Open CMS Admin ↗'))}</a>
+          </div>
+
+          ${
+            lastBackup
+              ? `<div class="alert-ok" style="margin-bottom:12px;font-size:12px">
+                  <strong>Backup OK:</strong> <span class="mono">${esc(lastBackup.filename)}</span> (${esc(lastBackup.sizeMb)} MB)<br/>
+                  <span class="mono">SHA-256: ${esc(lastBackup.sha256)}</span>
+                </div>`
+              : ''
+          }
+          ${
+            lastUpdate
+              ? `<div class="${lastUpdate.healthy ? 'alert-ok' : 'alert-warn'}" style="margin-bottom:12px;font-size:12px">
+                  <strong>Update &amp; Migrate:</strong> ${esc(lastUpdate.previousVersion)} → ${esc(lastUpdate.newVersion)} · restarted=${esc(String(lastUpdate.restarted))} · healthy=${esc(String(lastUpdate.healthy))}
+                  <pre class="mono" style="margin-top:6px;white-space:pre-wrap;font-size:11px">${esc((lastUpdate.logs || []).join('\n'))}</pre>
+                </div>`
+              : ''
+          }
+        `;
+
+        mount.querySelector('#fcms-health-btn')?.addEventListener('click', (e) => {
+          withBusy(e.currentTarget, loadHealth);
+        });
+        mount.querySelector('#fcms-backup-btn')?.addEventListener('click', (e) => {
+          withBusy(e.currentTarget, async () => {
+            try {
+              lastBackup = await api('POST', `/api/apps/${encodeURIComponent(app.id)}/cms/backup`, {}, { timeoutMs: 180000 });
+              toast(`Đã sao lưu FerrousCMS: ${lastBackup.filename}`);
+              if (onRefresh) await onRefresh();
+              await loadHealth();
+            } catch (err) {
+              toast(err.message || 'Sao lưu FerrousCMS thất bại.', 'err');
+            }
+          });
+        });
+        mount.querySelector('#fcms-update-btn')?.addEventListener('click', (e) => {
+          withBusy(e.currentTarget, async () => {
+            try {
+              lastUpdate = await api('POST', `/api/apps/${encodeURIComponent(app.id)}/cms/update`, {}, { timeoutMs: 120000 });
+              toast(`Đã cập nhật & migrate FerrousCMS (${lastUpdate.newVersion}).`);
+              if (onRefresh) await onRefresh();
+              await loadHealth();
+            } catch (err) {
+              toast(err.message || 'Cập nhật FerrousCMS thất bại.', 'err');
+            }
+          });
+        });
+      }
+
+      loadHealth();
+    },
+  });
 }
 
 function openSslManagerModal(app, container) {

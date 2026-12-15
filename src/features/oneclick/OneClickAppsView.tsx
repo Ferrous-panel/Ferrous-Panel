@@ -17,6 +17,8 @@ import {
   X
 } from 'lucide-react';
 import {
+  ManagedApp,
+  OneClickSetupSummary,
   OneClickTemplate,
   ServerPackageItem,
   WebServerEngineType
@@ -28,9 +30,15 @@ interface OneClickAppsViewProps {
   onDeployTemplate: (payload: {
     templateId: string;
     domain: string;
+    siteTitle?: string;
+    adminEmail?: string;
+    adminUser?: string;
+    adminPassword?: string;
+    cmsProfile?: string;
+    enableSsl?: boolean;
     createDb: boolean;
     webServerEngine?: WebServerEngineType;
-  }) => Promise<void>;
+  }) => Promise<ManagedApp | void>;
   onPackageAction: (
     pkgId: string,
     action: 'start' | 'stop' | 'restart' | 'install' | 'uninstall'
@@ -52,12 +60,23 @@ export const OneClickAppsView: React.FC<OneClickAppsViewProps> = ({
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const [selectedTpl, setSelectedTpl] = useState<OneClickTemplate | null>(null);
   const [domainInput, setDomainInput] = useState('');
+  const [siteTitleInput, setSiteTitleInput] = useState('');
+  const [cmsProfileInput, setCmsProfileInput] = useState<'news' | 'shop' | 'company' | 'portfolio'>('news');
+  const [adminEmailInput, setAdminEmailInput] = useState('');
+  const [adminUserInput, setAdminUserInput] = useState('admin');
+  const [adminPasswordInput, setAdminPasswordInput] = useState('');
+  const [enableSsl, setEnableSsl] = useState(true);
   const [createDb, setCreateDb] = useState(true);
   const [webServerEngine, setWebServerEngine] = useState<WebServerEngineType>(
     'FerrousX (Rust Web Server)'
   );
   const [deploying, setDeploying] = useState(false);
   const [deployError, setDeployError] = useState<string | null>(null);
+  const [setupResult, setSetupResult] = useState<{
+    domain: string;
+    systemUser?: string;
+    summary: OneClickSetupSummary;
+  } | null>(null);
 
   // Package Config & Logs Modal State
   const [configPkg, setConfigPkg] = useState<ServerPackageItem | null>(null);
@@ -130,12 +149,27 @@ export const OneClickAppsView: React.FC<OneClickAppsViewProps> = ({
     setDeployError(null);
     setDeploying(true);
     try {
-      await onDeployTemplate({
+      const isFcms = selectedTpl.id === 'tpl-ferrous-cms';
+      const isWp = selectedTpl.id === 'tpl-wordpress-fpm';
+      const created = await onDeployTemplate({
         templateId: selectedTpl.id,
         domain: domainInput.trim(),
+        siteTitle: siteTitleInput.trim() || undefined,
+        adminEmail: adminEmailInput.trim() || undefined,
+        adminUser: (isFcms || isWp) && adminUserInput.trim() ? adminUserInput.trim() : undefined,
+        adminPassword: (isFcms || isWp) && adminPasswordInput.trim() ? adminPasswordInput.trim() : undefined,
+        cmsProfile: isFcms ? cmsProfileInput : undefined,
+        enableSsl,
         createDb,
         webServerEngine
       });
+      if (created && created.setupSummary) {
+        setSetupResult({
+          domain: created.domain,
+          systemUser: created.systemUser,
+          summary: created.setupSummary
+        });
+      }
       setSelectedTpl(null);
     } catch (err) {
       setDeployError(err instanceof Error ? err.message : 'Không thể triển khai template.');
@@ -455,6 +489,7 @@ export const OneClickAppsView: React.FC<OneClickAppsViewProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             {[
               'ALL',
+              'Rust CMS / Platform',
               'Modern JS Frameworks',
               'Rust Backend',
               'PHP CMS / Framework',
@@ -513,8 +548,16 @@ export const OneClickAppsView: React.FC<OneClickAppsViewProps> = ({
                       setDeployError(null);
                       setSelectedTpl(tpl);
                       setDomainInput(
-                        `${tpl.id.replace('tpl-', '').split('-')[0]}.example.com`
+                        tpl.id === 'tpl-ferrous-cms'
+                          ? 'news.example.vn'
+                          : `${tpl.id.replace('tpl-', '').split('-')[0]}.example.com`
                       );
+                      setSiteTitleInput(
+                        tpl.id === 'tpl-ferrous-cms' ? 'FerrousCMS Site' : tpl.name
+                      );
+                      setCmsProfileInput('news');
+                      setAdminUserInput('admin');
+                      setAdminPasswordInput('');
                       setCreateDb(tpl.requiresDb !== 'None');
                     }}
                     className="w-full px-3.5 py-2 text-xs font-medium text-white bg-orange-600 hover:bg-orange-500 rounded-lg transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer"
@@ -607,8 +650,8 @@ export const OneClickAppsView: React.FC<OneClickAppsViewProps> = ({
 
       {/* 1-Click Deploy Modal */}
       {selectedTpl && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-xs p-4">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl max-w-lg w-full overflow-hidden shadow-2xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-xs p-4 overflow-y-auto">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl max-w-lg w-full overflow-hidden shadow-2xl my-auto">
             <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Layers className="w-4 h-4 text-orange-500" />
@@ -634,10 +677,86 @@ export const OneClickAppsView: React.FC<OneClickAppsViewProps> = ({
                   required
                   value={domainInput}
                   onChange={(e) => setDomainInput(e.target.value)}
-                  placeholder="vd: app.example.com"
+                  placeholder={selectedTpl.id === 'tpl-ferrous-cms' ? 'news.example.vn' : 'vd: app.example.com'}
                   className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                 />
               </div>
+
+              {selectedTpl.id === 'tpl-ferrous-cms' && (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Tiêu đề trang (Site Title)
+                      </label>
+                      <input
+                        type="text"
+                        value={siteTitleInput}
+                        onChange={(e) => setSiteTitleInput(e.target.value)}
+                        placeholder="FerrousCMS Site"
+                        className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Loại Website (CMS Profile)
+                      </label>
+                      <select
+                        value={cmsProfileInput}
+                        onChange={(e) =>
+                          setCmsProfileInput(
+                            e.target.value as 'news' | 'shop' | 'company' | 'portfolio'
+                          )
+                        }
+                        className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      >
+                        <option value="news">News &amp; Blog (Tin tức, RSS, Sitemap)</option>
+                        <option value="shop">Online Shop (Giỏ hàng, Đơn hàng, VietQR)</option>
+                        <option value="company">Company Landing (Dịch vụ, Giá, FAQ)</option>
+                        <option value="portfolio">Portfolio (Dự án, Case Study)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Admin User
+                      </label>
+                      <input
+                        type="text"
+                        value={adminUserInput}
+                        onChange={(e) => setAdminUserInput(e.target.value)}
+                        placeholder="admin"
+                        className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Admin Email
+                      </label>
+                      <input
+                        type="email"
+                        value={adminEmailInput}
+                        onChange={(e) => setAdminEmailInput(e.target.value)}
+                        placeholder="admin@example.vn"
+                        className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Mật khẩu (tự sinh nếu trống)
+                      </label>
+                      <input
+                        type="password"
+                        value={adminPasswordInput}
+                        onChange={(e) => setAdminPasswordInput(e.target.value)}
+                        placeholder="≥ 10 ký tự"
+                        className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
 
               <div className="space-y-1.5">
                 <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -672,16 +791,18 @@ export const OneClickAppsView: React.FC<OneClickAppsViewProps> = ({
                     /www/wwwroot/{domainInput || 'domain'}
                   </span>
                 </div>
+                {selectedTpl.id === 'tpl-ferrous-cms' && (
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">Cô lập quyền (UID):</span>
+                    <span className="text-emerald-600 dark:text-emerald-400">
+                      fcms_&lt;domain&gt; (không chạy root)
+                    </span>
+                  </div>
+                )}
                 <div className="flex justify-between">
-                  <span className="text-slate-500">Lệnh Build tự động:</span>
+                  <span className="text-slate-500">Lệnh Build / Migrate:</span>
                   <span className="text-emerald-600 dark:text-emerald-400">
                     {selectedTpl.buildCommand}
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-500">Nạp môi trường tự động:</span>
-                  <span className="text-sky-600 dark:text-sky-400 text-right">
-                    Tự cài Runtime + Build + Systemd + FerrousX VHost
                   </span>
                 </div>
                 <div className="flex justify-between">
@@ -704,9 +825,22 @@ export const OneClickAppsView: React.FC<OneClickAppsViewProps> = ({
                     Tự động khởi tạo cơ sở dữ liệu{' '}
                     <strong>{selectedTpl.requiresDb}</strong> và gắn biến môi
                     trường
+                    {selectedTpl.id === 'tpl-ferrous-cms'
+                      ? ' (bỏ chọn để dùng SQLite 3 WAL nhẹ tại chỗ)'
+                      : ''}
                   </span>
                 </label>
               )}
+
+              <label className="flex items-center gap-2.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={enableSsl}
+                  onChange={(e) => setEnableSsl(e.target.checked)}
+                  className="rounded border-slate-300 text-orange-600 focus:ring-orange-500"
+                />
+                <span>Bật HTTPS / SSL ngay khi triển khai</span>
+              </label>
 
               {deployError && (
                 <div className="p-3 rounded-lg border border-rose-500/40 bg-rose-500/10 text-xs text-rose-600 dark:text-rose-400">
@@ -734,6 +868,78 @@ export const OneClickAppsView: React.FC<OneClickAppsViewProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* One-Time Setup Summary Modal (Credentials shown once, never stored in SQLite) */}
+      {setupResult && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-xs p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl max-w-lg w-full overflow-hidden shadow-2xl">
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-500" />
+                <h2 className="text-base font-bold text-slate-900 dark:text-slate-100 font-display">
+                  Hoàn tất triển khai: {setupResult.domain}
+                </h2>
+              </div>
+              <button
+                onClick={() => setSetupResult(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-6 space-y-4 text-xs">
+              <div className="p-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">
+                {setupResult.summary.message}
+              </div>
+              <div className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 space-y-2 font-mono">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Website:</span>
+                  <a href={setupResult.summary.siteUrl} target="_blank" rel="noopener noreferrer" className="text-orange-500 underline">
+                    {setupResult.summary.siteUrl}
+                  </a>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Admin URL:</span>
+                  <a href={setupResult.summary.adminUrl} target="_blank" rel="noopener noreferrer" className="text-orange-500 underline">
+                    {setupResult.summary.adminUrl}
+                  </a>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Admin User:</span>
+                  <span className="text-slate-900 dark:text-slate-100 font-bold">{setupResult.summary.adminUser}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Mật khẩu (hiển thị 1 lần):</span>
+                  <span className="text-emerald-600 dark:text-emerald-400 font-bold">
+                    {setupResult.summary.adminPassword || '(đã cấu hình)'}
+                  </span>
+                </div>
+                {setupResult.systemUser && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-500">Linux User (Isolated):</span>
+                    <span className="text-slate-900 dark:text-slate-100">{setupResult.systemUser}</span>
+                  </div>
+                )}
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Database:</span>
+                  <span className="text-slate-900 dark:text-slate-100">
+                    {setupResult.summary.dbName || 'SQLite 3 (WAL)'}
+                  </span>
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setSetupResult(null)}
+                  className="px-4 py-2 text-xs font-medium text-white bg-orange-600 hover:bg-orange-500 rounded-lg cursor-pointer"
+                >
+                  Đóng
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

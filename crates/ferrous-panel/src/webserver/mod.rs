@@ -1030,6 +1030,19 @@ pub trait CommandExecutor: fmt::Debug + Send + Sync {
         self.run(bin, args, timeout)
     }
 
+    fn run_with_env_and_stdin<'a>(
+        &'a self,
+        bin: AllowedBinary,
+        args: &'a [&'a str],
+        envs: &'a [(&'a str, &'a str)],
+        cwd: Option<&'a Path>,
+        stdin_bytes: &'a [u8],
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<CmdOutput, PanelError>> {
+        let _ = (envs, cwd);
+        self.run_with_stdin(bin, args, stdin_bytes, timeout)
+    }
+
     fn run_to_file<'a>(
         &'a self,
         bin: AllowedBinary,
@@ -1105,6 +1118,25 @@ impl CommandExecutor for SystemCommandExecutor {
         timeout: Duration,
     ) -> BoxFuture<'a, Result<CmdOutput, PanelError>> {
         Box::pin(cmd::run_with_stdin(bin, args, stdin_bytes, timeout))
+    }
+
+    fn run_with_env_and_stdin<'a>(
+        &'a self,
+        bin: AllowedBinary,
+        args: &'a [&'a str],
+        envs: &'a [(&'a str, &'a str)],
+        cwd: Option<&'a Path>,
+        stdin_bytes: &'a [u8],
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<CmdOutput, PanelError>> {
+        Box::pin(cmd::run_with_env_and_stdin(
+            bin,
+            args,
+            envs,
+            cwd,
+            stdin_bytes,
+            timeout,
+        ))
     }
 
     fn run_to_file<'a>(

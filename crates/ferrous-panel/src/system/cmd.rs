@@ -95,6 +95,7 @@ pub enum AllowedBinary {
     Runuser,
     PgAdminPython,
     PgAdminGunicorn,
+    FerrousCms,
 }
 
 impl AllowedBinary {
@@ -183,6 +184,7 @@ impl AllowedBinary {
             Self::Runuser => "runuser",
             Self::PgAdminPython => "pgadmin-python3",
             Self::PgAdminGunicorn => "pgadmin-gunicorn",
+            Self::FerrousCms => "ferrous-cms",
         }
     }
 
@@ -277,6 +279,7 @@ impl AllowedBinary {
             "runuser" => Some(Self::Runuser),
             "pgadmin-python3" => Some(Self::PgAdminPython),
             "pgadmin-gunicorn" => Some(Self::PgAdminGunicorn),
+            "ferrous-cms" => Some(Self::FerrousCms),
             _ => None,
         }
     }
@@ -366,6 +369,7 @@ impl AllowedBinary {
             Self::Runuser => &["/usr/sbin/runuser", "/sbin/runuser", "/usr/bin/runuser"],
             Self::PgAdminPython => &["/var/lib/pgadmin/venv/bin/python3"],
             Self::PgAdminGunicorn => &["/var/lib/pgadmin/venv/bin/gunicorn"],
+            Self::FerrousCms => &["/usr/local/bin/ferrous-cms", "/usr/bin/ferrous-cms"],
         }
     }
 
@@ -628,6 +632,19 @@ pub async fn run_with_stdin(
     stdin_bytes: &[u8],
     timeout: Duration,
 ) -> Result<CmdOutput, PanelError> {
+    run_with_env_and_stdin(bin, args, &[], None, stdin_bytes, timeout).await
+}
+
+/// Runs an allowlisted binary directly (`execve`, no shell) with cleaned environment variables,
+/// optional cwd, and `stdin_bytes` piped to its stdin (never leaking secrets via argv).
+pub async fn run_with_env_and_stdin(
+    bin: AllowedBinary,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    cwd: Option<&Path>,
+    stdin_bytes: &[u8],
+    timeout: Duration,
+) -> Result<CmdOutput, PanelError> {
     if timeout.is_zero() {
         return Err(PanelError::Validation(
             "command timeout must be greater than zero".to_string(),
@@ -640,6 +657,13 @@ pub async fn run_with_stdin(
             ));
         }
     }
+    for (k, v) in envs {
+        if k.contains('\0') || v.contains('\0') {
+            return Err(PanelError::Forbidden(
+                "NUL byte in command environment is forbidden".to_string(),
+            ));
+        }
+    }
     let resolved = bin.resolve_path()?;
     let mut cmd = Command::new(resolved);
     cmd.args(args)
@@ -648,7 +672,10 @@ pub async fn run_with_stdin(
         .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
-    configure_clean_child_env(&mut cmd, &[]);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    configure_clean_child_env(&mut cmd, envs);
 
     let mut child = cmd.spawn()?;
     if let Some(mut stdin) = child.stdin.take() {

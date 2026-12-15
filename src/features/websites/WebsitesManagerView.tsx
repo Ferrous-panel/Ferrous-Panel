@@ -26,6 +26,9 @@ import {
   ActiveTab,
   DirectoryPrivacyItem,
   EnvVar,
+  FerrousCmsBackupResult,
+  FerrousCmsHealthReport,
+  FerrousCmsUpdateResult,
   HotlinkProtectionConfig,
   ManagedApp,
   RedirectRuleItem,
@@ -65,6 +68,9 @@ interface WebsitesManagerViewProps {
   onTestWebsiteHttp: (appId: string) => Promise<WebsiteLiveTestResult | null>;
   onRenewSsl: (appId: string) => Promise<void>;
   onDeleteWebsite: (appId: string) => Promise<void>;
+  onCmsHealth?: (appId: string) => Promise<FerrousCmsHealthReport>;
+  onCmsBackup?: (appId: string) => Promise<FerrousCmsBackupResult>;
+  onCmsUpdate?: (appId: string) => Promise<FerrousCmsUpdateResult>;
   onOpenDeployModal: () => void;
 }
 
@@ -197,6 +203,7 @@ location ~ \\.php$ {
 
 type SiteModalTab =
   | 'domain_dir'
+  | 'ferrous_cms'
   | 'php_select'
   | 'redirects_hotlink'
   | 'rewrite_proxy'
@@ -219,6 +226,9 @@ export const WebsitesManagerView: React.FC<WebsitesManagerViewProps> = ({
   onTestWebsiteHttp,
   onRenewSsl,
   onDeleteWebsite,
+  onCmsHealth,
+  onCmsBackup,
+  onCmsUpdate,
   onOpenDeployModal
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
@@ -229,6 +239,10 @@ export const WebsitesManagerView: React.FC<WebsitesManagerViewProps> = ({
   const [modalTab, setModalTab] = useState<SiteModalTab>('domain_dir');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [statusToast, setStatusToast] = useState<string | null>(null);
+  const [cmsHealth, setCmsHealth] = useState<FerrousCmsHealthReport | null>(null);
+  const [cmsBackupResult, setCmsBackupResult] = useState<FerrousCmsBackupResult | null>(null);
+  const [cmsUpdateResult, setCmsUpdateResult] = useState<FerrousCmsUpdateResult | null>(null);
+  const [cmsError, setCmsError] = useState<string | null>(null);
 
   // Live Website Test Modal State
   const [liveTestResult, setLiveTestResult] =
@@ -237,6 +251,56 @@ export const WebsitesManagerView: React.FC<WebsitesManagerViewProps> = ({
 
   const selectedApp =
     apps.find((a) => a.id === selectedAppId) || apps[0] || null;
+
+  const handleRunCmsHealth = async (appId: string) => {
+    if (!onCmsHealth) return;
+    setCmsError(null);
+    setBusyAction('cms-health');
+    try {
+      const report = await onCmsHealth(appId);
+      setCmsHealth(report);
+    } catch (err) {
+      setCmsError(err instanceof Error ? err.message : 'Không thể kiểm tra /healthz.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRunCmsBackup = async (appId: string) => {
+    if (!onCmsBackup) return;
+    setCmsError(null);
+    setBusyAction('cms-backup');
+    try {
+      const res = await onCmsBackup(appId);
+      setCmsBackupResult(res);
+      setStatusToast(`Đã sao lưu FerrousCMS: ${res.filename} (${res.sizeMb} MB)`);
+      setTimeout(() => setStatusToast(null), 5000);
+    } catch (err) {
+      setCmsError(err instanceof Error ? err.message : 'Không thể sao lưu FerrousCMS.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRunCmsUpdate = async (appId: string) => {
+    if (!onCmsUpdate) return;
+    setCmsError(null);
+    setBusyAction('cms-update');
+    try {
+      const res = await onCmsUpdate(appId);
+      setCmsUpdateResult(res);
+      setStatusToast(`Đã chạy migrate & cập nhật FerrousCMS (${res.newVersion}).`);
+      setTimeout(() => setStatusToast(null), 5000);
+      if (onCmsHealth) {
+        const report = await onCmsHealth(appId).catch(() => null);
+        if (report) setCmsHealth(report);
+      }
+    } catch (err) {
+      setCmsError(err instanceof Error ? err.message : 'Không thể cập nhật FerrousCMS.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   // Editable states inside Site Configuration Modal
   const [aliasesText, setAliasesText] = useState('');
@@ -697,8 +761,21 @@ export const WebsitesManagerView: React.FC<WebsitesManagerViewProps> = ({
                   </td>
 
                   <td className="py-3.5 px-4">
-                    <div className="font-medium text-slate-900 dark:text-slate-100">
-                      {site.framework}
+                    <div className="font-medium text-slate-900 dark:text-slate-100 flex items-center gap-1.5 flex-wrap">
+                      <span>{site.framework}</span>
+                      {site.cmsKind === 'ferrous-cms' && (
+                        <span className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
+                          FerrousCMS
+                        </span>
+                      )}
+                      {site.systemUser && (
+                        <span
+                          className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                          title="Chạy tách biệt bằng user Linux riêng (không chạy root)"
+                        >
+                          uid:{site.systemUser}
+                        </span>
+                      )}
                     </div>
                     <div className="text-slate-500 font-mono">
                       <span
@@ -774,6 +851,23 @@ export const WebsitesManagerView: React.FC<WebsitesManagerViewProps> = ({
 
                   <td className="py-3.5 px-4 text-right whitespace-nowrap">
                     <div className="inline-flex items-center gap-1.5">
+                      {site.cmsKind === 'ferrous-cms' && (
+                        <button
+                          onClick={() => {
+                            setCmsHealth(null);
+                            setCmsBackupResult(null);
+                            setCmsUpdateResult(null);
+                            setCmsError(null);
+                            openSiteModal(site, 'ferrous_cms');
+                            handleRunCmsHealth(site.id);
+                          }}
+                          className="px-2.5 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                          title="Kiểm tra /healthz, Sao lưu .tar.zst và Cập nhật Migrate FerrousCMS"
+                        >
+                          <Sparkles className="w-3.5 h-3.5" />
+                          CMS
+                        </button>
+                      )}
                       <button
                         onClick={() => handleRunLiveHttpTest(site)}
                         disabled={testingSiteId === site.id}
@@ -951,6 +1045,15 @@ export const WebsitesManagerView: React.FC<WebsitesManagerViewProps> = ({
                     label: 'Tên miền & Thư mục gốc',
                     icon: Globe
                   },
+                  ...(selectedApp.cmsKind === 'ferrous-cms'
+                    ? [
+                        {
+                          id: 'ferrous_cms',
+                          label: 'FerrousCMS (Health / Backup / Update)',
+                          icon: Sparkles
+                        }
+                      ]
+                    : []),
                   {
                     id: 'php_select',
                     label: 'Phiên bản PHP (MultiPHP)',
@@ -997,7 +1100,12 @@ export const WebsitesManagerView: React.FC<WebsitesManagerViewProps> = ({
                   return (
                     <button
                       key={item.id}
-                      onClick={() => setModalTab(item.id as SiteModalTab)}
+                      onClick={() => {
+                        setModalTab(item.id as SiteModalTab);
+                        if (item.id === 'ferrous_cms' && !cmsHealth) {
+                          handleRunCmsHealth(selectedApp.id);
+                        }
+                      }}
                       className={`w-full flex items-center gap-2.5 px-3 py-2.5 text-xs font-medium rounded-lg transition-colors text-left cursor-pointer ${
                         active
                           ? 'bg-orange-600 text-white'
@@ -1013,6 +1121,116 @@ export const WebsitesManagerView: React.FC<WebsitesManagerViewProps> = ({
 
               {/* Right Content Area */}
               <div className="md:col-span-9 p-6 flex flex-col justify-between">
+                {modalTab === 'ferrous_cms' && (
+                  <div className="space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                          Quản trị FerrousCMS: {selectedApp.domain}
+                        </h3>
+                        <p className="text-xs font-mono text-slate-500">
+                          User tách biệt: {selectedApp.systemUser || 'fcms'} · Loopback 127.0.0.1:{selectedApp.internalPort} · Unit: {selectedApp.systemdUnit || '—'}
+                        </p>
+                      </div>
+                      <a
+                        href={`${selectedApp.sslEnabled ? 'https' : 'http'}://${selectedApp.domain}/admin`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-3 py-1.5 text-xs font-medium text-white bg-orange-600 hover:bg-orange-500 rounded-lg inline-flex items-center gap-1.5"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        Mở CMS Admin
+                      </a>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={busyAction === 'cms-health'}
+                        onClick={() => handleRunCmsHealth(selectedApp.id)}
+                        className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${busyAction === 'cms-health' ? 'animate-spin' : ''}`} />
+                        Kiểm tra /healthz
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyAction === 'cms-backup'}
+                        onClick={() => handleRunCmsBackup(selectedApp.id)}
+                        className="px-3 py-1.5 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-500 rounded-lg inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <Database className="w-3.5 h-3.5" />
+                        {busyAction === 'cms-backup' ? 'Đang sao lưu...' : 'Sao lưu .tar.zst (SHA-256)'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyAction === 'cms-update'}
+                        onClick={() => handleRunCmsUpdate(selectedApp.id)}
+                        className="px-3 py-1.5 text-xs font-medium text-orange-700 dark:text-orange-300 bg-orange-500/15 hover:bg-orange-500/25 border border-orange-500/30 rounded-lg inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <RotateCw className={`w-3.5 h-3.5 ${busyAction === 'cms-update' ? 'animate-spin' : ''}`} />
+                        {busyAction === 'cms-update' ? 'Đang chạy Migrate...' : 'Cập nhật & Migrate CSDL'}
+                      </button>
+                    </div>
+
+                    {cmsError && (
+                      <div className="p-3 rounded-lg border border-rose-500/40 bg-rose-500/10 text-xs text-rose-600 dark:text-rose-400">
+                        {cmsError}
+                      </div>
+                    )}
+
+                    {cmsHealth && (
+                      <div className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-2 text-xs font-mono">
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-500">Trạng thái /healthz:</span>
+                          <span className={cmsHealth.reachable && cmsHealth.status === 'ok' ? 'text-emerald-600 dark:text-emerald-400 font-bold' : 'text-amber-600 dark:text-amber-400 font-bold'}>
+                            {cmsHealth.reachable ? `${cmsHealth.status.toUpperCase()} (v${cmsHealth.version || '—'})` : 'UNREACHABLE'}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-500">Database / Installed:</span>
+                          <span className="text-slate-900 dark:text-slate-100">
+                            {cmsHealth.dbDriver || '—'} · installed={String(cmsHealth.installed)}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-500">Theme / Modules:</span>
+                          <span className="text-slate-900 dark:text-slate-100">
+                            {cmsHealth.activeTheme || '—'} · {(cmsHealth.activeModules || []).join(', ') || '—'}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-500">Uptime / Checked:</span>
+                          <span className="text-slate-900 dark:text-slate-100">
+                            {cmsHealth.uptimeSeconds}s · {cmsHealth.checkedAt}
+                          </span>
+                        </div>
+                        {cmsHealth.error && (
+                          <div className="text-rose-500 pt-1">{cmsHealth.error}</div>
+                        )}
+                      </div>
+                    )}
+
+                    {cmsBackupResult && (
+                      <div className="p-3.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-xs font-mono text-emerald-700 dark:text-emerald-300 space-y-1">
+                        <div className="font-bold">Backup hoàn tất: {cmsBackupResult.filename} ({cmsBackupResult.sizeMb} MB)</div>
+                        <div>SHA-256: {cmsBackupResult.sha256}</div>
+                      </div>
+                    )}
+
+                    {cmsUpdateResult && (
+                      <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-950 text-xs font-mono text-slate-200 space-y-1">
+                        <div className="text-emerald-400 font-bold">
+                          Update: {cmsUpdateResult.previousVersion} → {cmsUpdateResult.newVersion} · restarted={String(cmsUpdateResult.restarted)} · healthy={String(cmsUpdateResult.healthy)}
+                        </div>
+                        <pre className="whitespace-pre-wrap text-[11px] text-slate-300">
+                          {(cmsUpdateResult.logs || []).join('\n')}
+                        </pre>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {modalTab === 'domain_dir' && (
                   <div className="space-y-4">
                     <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">

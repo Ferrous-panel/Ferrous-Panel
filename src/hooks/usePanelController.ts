@@ -531,9 +531,15 @@ export function usePanelController(
   const handleDeployOneClick = async (payload: {
     templateId: string;
     domain: string;
+    siteTitle?: string;
+    adminEmail?: string;
+    adminUser?: string;
+    adminPassword?: string;
+    cmsProfile?: string;
+    enableSsl?: boolean;
     createDb: boolean;
     webServerEngine?: WebServerEngineType;
-  }) => {
+  }): Promise<ManagedApp> => {
     try {
       const res = await actixGatewayFetch('NGINX', '/api/oneclick/deploy', {
         method: 'POST',
@@ -547,12 +553,50 @@ export function usePanelController(
       const created: ManagedApp = await res.json();
       setApps((prev) => [created, ...prev]);
       setSelectedAppId(created.id);
-      setActiveTab('websites');
+      if (!created.setupSummary) {
+        setActiveTab('websites');
+      }
       fetchAllData();
+      return created;
     } catch (err) {
       console.error('[FerrousPanel] handleDeployOneClick error:', err);
       throw err;
     }
+  };
+
+  const handleCmsHealth = async (appId: string) => {
+    const res = await actixGatewayFetch('SYSTEMD', `/api/apps/${encodeURIComponent(appId)}/cms/health`);
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.error || `CMS health probe thất bại (HTTP ${res.status})`);
+    }
+    return res.json();
+  };
+
+  const handleCmsBackup = async (appId: string) => {
+    const res = await actixGatewayFetch('SYSTEMD', `/api/apps/${encodeURIComponent(appId)}/cms/backup`, {
+      method: 'POST'
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.error || `CMS backup thất bại (HTTP ${res.status})`);
+    }
+    const result = await res.json();
+    fetchAllData();
+    return result;
+  };
+
+  const handleCmsUpdate = async (appId: string) => {
+    const res = await actixGatewayFetch('SYSTEMD', `/api/apps/${encodeURIComponent(appId)}/cms/update`, {
+      method: 'POST'
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.error || `CMS update thất bại (HTTP ${res.status})`);
+    }
+    const result = await res.json();
+    fetchAllData();
+    return result;
   };
 
   const handlePackageAction = async (
@@ -1873,6 +1917,9 @@ export function usePanelController(
     handleDeleteWebsite,
     handleDeployNewWebsite,
     handleDeployOneClick,
+    handleCmsHealth,
+    handleCmsBackup,
+    handleCmsUpdate,
     handlePackageAction,
     handleSavePackageConfig,
     handleCreateDatabase,

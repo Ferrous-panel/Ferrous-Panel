@@ -54,6 +54,14 @@ fn package_system_meta(id: &str) -> Option<PackageSystemMeta> {
             is_cli_tool: false,
             version_args: &["--version"],
         }),
+        "pkg-ferrous-cms" => Some(PackageSystemMeta {
+            binary: AllowedBinary::FerrousCms,
+            systemd_unit: "",
+            apt_packages: &[],
+            real_config_path: "/etc/ferrous-panel/ferrous-cms.toml",
+            is_cli_tool: true,
+            version_args: &["--version"],
+        }),
         "pkg-bun" => Some(PackageSystemMeta {
             binary: AllowedBinary::Bun,
             systemd_unit: "",
@@ -463,6 +471,101 @@ pub(super) async fn install_zero_node_cli_package(
             }
             Ok("Installed Bytecode Alliance Wasmtime runtime -> /usr/local/bin/wasmtime".to_string())
         }
+        "pkg-ferrous-cms" => {
+            if !executor.is_binary_available(AllowedBinary::Tar) {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(PanelError::BinaryUnavailable("tar"));
+            }
+            let cms_arch = if arch == "aarch64" { "aarch64" } else { "x86_64" };
+            let meta_out = executor
+                .run(
+                    AllowedBinary::Curl,
+                    &[
+                        "-fsSL",
+                        "--proto",
+                        "=https",
+                        "--tlsv1.2",
+                        "--connect-timeout",
+                        "12",
+                        "--max-time",
+                        "25",
+                        "-H",
+                        "Accept: application/vnd.github+json",
+                        "-H",
+                        "User-Agent: FerrousPanel/2.5",
+                        "https://api.github.com/repos/Ferrous-panel/FerrousCMS/releases/latest",
+                    ],
+                    CMD_TIMEOUT,
+                )
+                .await?;
+            if !meta_out.success {
+                return Err(PanelError::Conflict(
+                    "Chưa có release binary trên GitHub Ferrous-panel/FerrousCMS; hãy biên dịch trực tiếp bằng `cargo build --release -p ferrous-cms-cli` và cài vào /usr/local/bin/ferrous-cms."
+                        .to_string(),
+                ));
+            }
+            let release: serde_json::Value = serde_json::from_str(&meta_out.stdout)
+                .map_err(|e| PanelError::Conflict(format!("không đọc được metadata FerrousCMS release: {e}")))?;
+            let suffix = format!("-{cms_arch}-linux.tar.gz");
+            let download_url = release
+                .get("assets")
+                .and_then(|a| a.as_array())
+                .and_then(|arr| {
+                    arr.iter().find_map(|item| {
+                        let name = item.get("name")?.as_str()?;
+                        if name.starts_with("ferrous-cms-") && name.ends_with(&suffix) {
+                            item.get("browser_download_url")?.as_str().map(str::to_string)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .ok_or_else(|| {
+                    PanelError::Conflict(format!(
+                        "không tìm thấy asset FerrousCMS phù hợp cho kiến trúc {cms_arch}-linux"
+                    ))
+                })?;
+
+            let tar_path = tmp_dir.join("ferrous-cms.tar.gz");
+            let tar_str =
+                download_https_verified(executor, &download_url, &tar_path, "FerrousCMS").await?;
+            let tmp_str = tmp_dir.display().to_string();
+            let ex = executor
+                .run(
+                    AllowedBinary::Tar,
+                    &["-xzf", &tar_str, "-C", &tmp_str],
+                    APT_TIMEOUT,
+                )
+                .await?;
+            if !ex.success {
+                return Err(PanelError::CommandFailed {
+                    binary: "tar",
+                    exit_code: ex.exit_code,
+                    stderr: ex.stderr,
+                });
+            }
+            let src_bin = find_file_recursive(&tmp_dir, "ferrous-cms").ok_or_else(|| {
+                PanelError::Conflict(
+                    "đã giải nén FerrousCMS nhưng không tìm thấy file binary 'ferrous-cms'".to_string(),
+                )
+            })?;
+            let src_str = src_bin.display().to_string();
+            let inst = executor
+                .run(
+                    AllowedBinary::Install,
+                    &["-m", "0755", &src_str, "/usr/local/bin/ferrous-cms"],
+                    CMD_TIMEOUT,
+                )
+                .await?;
+            if !inst.success {
+                return Err(PanelError::CommandFailed {
+                    binary: "install",
+                    exit_code: inst.exit_code,
+                    stderr: inst.stderr,
+                });
+            }
+            Ok("Installed FerrousCMS Pure-Rust binary -> /usr/local/bin/ferrous-cms".to_string())
+        }
         _ => Err(PanelError::Validation(format!(
             "unsupported CLI package '{id}'"
         ))),
@@ -474,6 +577,7 @@ pub(super) async fn install_zero_node_cli_package(
 
 fn default_software_packages(executor: &dyn CommandExecutor) -> Vec<ServerPackageItem> {
     let ferrousx_avail = executor.is_binary_available(AllowedBinary::Ferrousx);
+    let ferrous_cms_avail = executor.is_binary_available(AllowedBinary::FerrousCms);
     let bun_avail = executor.is_binary_available(AllowedBinary::Bun);
     let tw_avail = executor.is_binary_available(AllowedBinary::TailwindCli);
     let deno_avail = executor.is_binary_available(AllowedBinary::Deno);
@@ -505,6 +609,23 @@ fn default_software_packages(executor: &dyn CommandExecutor) -> Vec<ServerPackag
             rust_crate: Some("crates/ferrousx (hyper 1 + rustls 0.23)".to_string()),
             port: Some(80),
             config_content: "worker_threads = 0\nbind_http = \"0.0.0.0:80\"\nbind_https = \"0.0.0.0:443\"\nsites_dir = \"/etc/ferrousx/sites\"\nacme_webroot = \"/www/acme\"\nserver_tokens = false\n".to_string(),
+            logs: Vec::new(),
+        },
+        ServerPackageItem {
+            id: "pkg-ferrous-cms".to_string(),
+            name: "FerrousCMS Pure-Rust Modular CMS Binary".to_string(),
+            category: "Rust CMS / Platform".to_string(),
+            version: if ferrous_cms_avail { "installed" } else { "not installed" }.to_string(),
+            description: "Single-binary self-hosted CMS written in pure Rust (Axum + SQLx + MiniJinja + Wasmtime plugins) supporting News, Shop (VietQR), Company & Portfolio sites with per-site UID isolation.".to_string(),
+            installed: ferrous_cms_avail,
+            status: if ferrous_cms_avail { "running" } else { "not_installed" }.to_string(),
+            memory_mb: 0.0,
+            config_path: "/etc/ferrous-panel/ferrous-cms.toml".to_string(),
+            is_rust_native: true,
+            replaced_legacy_package: Some("WordPress / Ghost / Strapi (PHP & Node.js)".to_string()),
+            rust_crate: Some("Ferrous-panel/FerrousCMS (/usr/local/bin/ferrous-cms)".to_string()),
+            port: Some(8090),
+            config_content: "# FerrousCMS global binary defaults (each site uses /www/wwwroot/<domain>/cms.toml)\n".to_string(),
             logs: Vec::new(),
         },
         ServerPackageItem {
@@ -1179,6 +1300,7 @@ pub async fn software_package_action(
                 if let Some(ref m) = meta {
                     if m.is_cli_tool && m.apt_packages.is_empty() {
                         let bin_path = match id {
+                            "pkg-ferrous-cms" => Some("/usr/local/bin/ferrous-cms"),
                             "pkg-bun" => Some("/usr/local/bin/bun"),
                             "pkg-tailwindcss" => Some("/usr/local/bin/tailwindcss"),
                             "pkg-deno" => Some("/usr/local/bin/deno"),

@@ -95,6 +95,60 @@ export interface ManagedApp {
   logs: string[];
   systemdUnit: string;
   nginxVhost: string;
+  systemUser?: string;
+  cmsKind?: string;
+  setupSummary?: OneClickSetupSummary;
+}
+
+export interface OneClickSetupSummary {
+  siteUrl: string;
+  adminUrl: string;
+  adminUser: string;
+  adminPassword?: string | null;
+  adminEmail: string;
+  dbName?: string | null;
+  dbUser?: string | null;
+  autoInstalled: boolean;
+  message: string;
+}
+
+export interface FerrousCmsHealthReport {
+  appId: string;
+  domain: string;
+  systemUser?: string | null;
+  internalPort: number;
+  reachable: boolean;
+  status: string;
+  version: string;
+  dbDriver: string;
+  installed: boolean;
+  uptimeSeconds: number;
+  activeModules: string[];
+  activeTheme: string;
+  checkedAt: string;
+  error?: string | null;
+}
+
+export interface FerrousCmsBackupResult {
+  appId: string;
+  domain: string;
+  filename: string;
+  path: string;
+  sizeMb: number;
+  sha256: string;
+  createdAt: string;
+}
+
+export interface FerrousCmsUpdateResult {
+  appId: string;
+  domain: string;
+  binaryPath: string;
+  previousVersion: string;
+  newVersion: string;
+  migrated: boolean;
+  restarted: boolean;
+  healthy: boolean;
+  logs: string[];
 }
 
 export interface RedirectRuleItem {
@@ -157,6 +211,7 @@ export interface OneClickTemplate {
   id: string;
   name: string;
   category:
+    | 'Rust CMS / Platform'
     | 'Rust Backend'
     | 'Modern JS Frameworks'
     | 'PHP CMS / Framework'
@@ -177,6 +232,7 @@ export interface ServerPackageItem {
   id: string;
   name: string;
   category:
+    | 'Rust CMS / Platform'
     | 'Rust Supplemental Package'
     | 'JS/CSS Zero-Node'
     | 'Web Server'

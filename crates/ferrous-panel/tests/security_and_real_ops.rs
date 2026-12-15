@@ -1054,6 +1054,7 @@ fn oneclick_wordpress_preflight_returns_409_and_api_rejects_invalid_json_with_40
             web_server_engine: None,
             auto_install_deps: true,
             source_url: None,
+            cms_profile: None,
         };
         let wp_res = oneclick::deploy_oneclick(wp_req, &mod_store, &prod_cfg, &ws_mgr).await;
         ensure(
@@ -1411,6 +1412,7 @@ fn wordpress_oneclick_auto_installs_tables_and_returns_admin_credentials() -> Re
             web_server_engine: None,
             auto_install_deps: false,
             source_url: None,
+            cms_profile: None,
         };
 
         let deployed = oneclick::deploy_oneclick(req, &mod_store, &cfg, &ws_mgr).await?;

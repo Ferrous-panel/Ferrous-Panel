@@ -1,4 +1,6 @@
 use super::common::*;
+use crate::api::contract::{EnvVar, WebServerEngineType};
+use crate::system::validate::ServiceName;
 use rand::rngs::OsRng;
 use rand::RngCore;
 
@@ -116,6 +118,20 @@ if ( ! defined( 'WP_HOME' ) && ! defined( 'WP_SITEURL' ) && ! empty( $_SERVER['H
 
 pub fn list_oneclick_templates() -> Vec<OneClickTemplate> {
     vec![
+        OneClickTemplate {
+            id: "tpl-ferrous-cms".to_string(),
+            name: "FerrousCMS — Pure-Rust Modular CMS (News / Shop / Company / Portfolio)".to_string(),
+            category: "Rust CMS / Platform".to_string(),
+            framework: WebsiteRuntimeType::AxumRust,
+            version: "0.1.0 (Axum + SQLx + Wasmtime)".to_string(),
+            description: "CMS mã nguồn mở thuần Rust (Zero-Node.js), chạy user Linux tách biệt cho từng site (fcms_<slug>, không chạy root), hỗ trợ PostgreSQL 17 hoặc SQLite 3 WAL, chọn reverse proxy FerrousX hoặc Nginx, 4 theme dựng sẵn & plugin WebAssembly sandbox.".to_string(),
+            default_port: 8090,
+            requires_db: "PostgreSQL 17".to_string(),
+            build_command: "ferrous-cms migrate".to_string(),
+            exec_command_template: "/usr/local/bin/ferrous-cms serve".to_string(),
+            popular_score: "Pure-Rust · Per-Site UID · Zero-Node.js".to_string(),
+            git_repo_url: None,
+        },
         OneClickTemplate {
             id: "tpl-tailwind-static".to_string(),
             name: "Tailwind CSS v4 + HTML/JS (Zero-Node.js)".to_string(),
@@ -908,6 +924,32 @@ echo "WP_INSTALLED_OK\n";
     }
 }
 
+fn allocate_ferrous_cms_port(existing_apps: &[ManagedApp], panel_port: u16) -> u16 {
+    let mut fallback = 8090u16;
+    for cand in 8090u16..=8999u16 {
+        if cand == panel_port {
+            continue;
+        }
+        let in_use = existing_apps.iter().any(|a| {
+            !matches!(
+                a.framework,
+                WebsiteRuntimeType::StaticHtmlSpa
+                    | WebsiteRuntimeType::ViteSpa
+                    | WebsiteRuntimeType::Php83Fpm
+                    | WebsiteRuntimeType::PhpSymfony7
+            ) && a.internal_port == cand
+        });
+        if in_use {
+            continue;
+        }
+        fallback = cand;
+        if std::net::TcpListener::bind(("127.0.0.1", cand)).is_ok() {
+            return cand;
+        }
+    }
+    fallback
+}
+
 pub async fn deploy_oneclick(
     req: OneClickDeployRequest,
     store: &ModuleStore,
@@ -942,10 +984,13 @@ pub async fn deploy_oneclick(
         Some(raw) => Some(validate_external_source_url(raw)?),
         None => None,
     };
-    let custom_is_archive = custom_source.as_deref().map(|u| {
-        let l = u.to_ascii_lowercase();
-        l.ends_with(".tar.gz") || l.ends_with(".tgz") || l.ends_with(".zip")
-    }).unwrap_or(false);
+    let custom_is_archive = custom_source
+        .as_deref()
+        .map(|u| {
+            let l = u.to_ascii_lowercase();
+            l.ends_with(".tar.gz") || l.ends_with(".tgz") || l.ends_with(".zip")
+        })
+        .unwrap_or(false);
     let effective_git_url = if custom_is_archive {
         String::new()
     } else if let Some(ref url) = custom_source {
@@ -961,6 +1006,7 @@ pub async fn deploy_oneclick(
         WebsiteRuntimeType::StaticHtmlSpa
     };
 
+    let is_ferrous_cms = tpl.id == "tpl-ferrous-cms";
     let is_wordpress = tpl.id == "tpl-wordpress-fpm";
     let is_laravel = tpl.id == "tpl-laravel-11";
     let is_tailwind = tpl.id == "tpl-tailwind-static";
@@ -972,12 +1018,42 @@ pub async fn deploy_oneclick(
         effective_framework,
         WebsiteRuntimeType::NextJs15 | WebsiteRuntimeType::Astro5
     );
-    let is_rust = matches!(
-        effective_framework,
-        WebsiteRuntimeType::ActixWebRust | WebsiteRuntimeType::AxumRust
-    );
+    let is_rust = !is_ferrous_cms
+        && matches!(
+            effective_framework,
+            WebsiteRuntimeType::ActixWebRust | WebsiteRuntimeType::AxumRust
+        );
 
     // Auto-provision missing external runtimes & services in production before deploying
+    if prod && is_ferrous_cms && !executor.is_binary_available(AllowedBinary::FerrousCms) {
+        if auto_install
+            && ensure_apt_tool(
+                executor,
+                &mut apt,
+                AllowedBinary::Curl,
+                "curl",
+                true,
+                &mut provision_logs,
+            )
+            .await
+            .is_ok()
+        {
+            if let Ok(msg) =
+                super::software::install_zero_node_cli_package("pkg-ferrous-cms", executor).await
+            {
+                provision_logs.push(format!(
+                    "[{}] [auto-provision] {msg}",
+                    Utc::now().to_rfc3339()
+                ));
+            }
+        }
+        if !executor.is_binary_available(AllowedBinary::FerrousCms) {
+            return Err(PanelError::Conflict(
+                "Thiếu binary FerrousCMS (/usr/local/bin/ferrous-cms). Hãy cài 'FerrousCMS Pure-Rust Binary' trong mục 'PHP-FPM & Phần mềm' hoặc build binary từ https://github.com/Ferrous-panel/FerrousCMS."
+                    .to_string(),
+            ));
+        }
+    }
     if prod && is_php {
         let ver = ensure_php_fpm_ready(executor, &mut apt, auto_install, &mut provision_logs).await?;
         provision_logs.push(format!(
@@ -1047,7 +1123,81 @@ pub async fn deploy_oneclick(
     let site_dir = SafePath::under_root(&config.wwwroot, domain.as_str())?;
     std::fs::create_dir_all(site_dir.as_path())?;
 
-    if custom_is_archive {
+    let mut fcms_system_user: Option<String> = None;
+    let mut fcms_toml_path: Option<PathBuf> = None;
+    let mut fcms_internal_port: Option<u16> = None;
+    let mut extra_env_vars: Vec<EnvVar> = Vec::new();
+    let mut effective_exec_command = if tpl.exec_command_template.is_empty() {
+        "/usr/bin/env".to_string()
+    } else {
+        tpl.exec_command_template.clone()
+    };
+
+    if is_ferrous_cms {
+        let fcms_user = crate::modules::ferrous_cms::derive_fcms_linux_user(domain.as_str())?;
+        let existing_apps = store.list_apps()?;
+        let port = allocate_ferrous_cms_port(&existing_apps, config.port);
+        let bind_addr = format!("127.0.0.1:{port}");
+        let scheme = if req.enable_ssl { "https" } else { "http" };
+        let public_url = format!("{scheme}://{}", domain.as_str());
+        let cms_toml = crate::modules::ferrous_cms::write_site_cms_toml(
+            site_dir.as_path(),
+            &bind_addr,
+            &public_url,
+            req.enable_ssl,
+        )?;
+        let created_user = crate::modules::ferrous_cms::ensure_fcms_linux_user(
+            &fcms_user,
+            site_dir.as_path(),
+            config,
+            executor,
+        )
+        .await?;
+        provision_logs.push(format!(
+            "[{}] [ferrous-cms] Cô lập site với user hệ thống riêng '{}' (non-root, created={created_user}), bind {bind_addr}.",
+            Utc::now().to_rfc3339(),
+            fcms_user.as_str()
+        ));
+
+        let data_dir_str = site_dir.as_path().join("data").display().to_string();
+        extra_env_vars.push(EnvVar {
+            key: "FERROUS_CMS_BIND".to_string(),
+            value: bind_addr,
+        });
+        extra_env_vars.push(EnvVar {
+            key: "FERROUS_CMS_DATA_DIR".to_string(),
+            value: data_dir_str,
+        });
+        extra_env_vars.push(EnvVar {
+            key: "FERROUS_CMS_PUBLIC_URL".to_string(),
+            value: public_url,
+        });
+        extra_env_vars.push(EnvVar {
+            key: "FERROUS_CMS_SECURE_COOKIE".to_string(),
+            value: if req.enable_ssl { "true" } else { "false" }.to_string(),
+        });
+        if !wants_db {
+            let sqlite_url = format!(
+                "sqlite://{}?mode=rwc",
+                site_dir
+                    .as_path()
+                    .join("data/ferrous-cms.sqlite3")
+                    .display()
+            );
+            extra_env_vars.push(EnvVar {
+                key: "DATABASE_URL".to_string(),
+                value: sqlite_url,
+            });
+        }
+
+        let cms_bin = AllowedBinary::FerrousCms
+            .resolved_path_str()
+            .unwrap_or(crate::modules::ferrous_cms::DEFAULT_FCMS_BINARY_PATH);
+        effective_exec_command = format!("{cms_bin} serve --config {}", cms_toml.display());
+        fcms_system_user = Some(fcms_user.as_str().to_string());
+        fcms_toml_path = Some(cms_toml);
+        fcms_internal_port = Some(port);
+    } else if custom_is_archive {
         if prod {
             if let Some(ref url) = custom_source {
                 download_and_extract_external_archive(
@@ -1125,10 +1275,23 @@ pub async fn deploy_oneclick(
 
     const PASS_CHARS: &[u8] =
         b"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#%^&*";
+    // URL-safe alphanumeric DB password alphabet so postgres://user:pass@127.0.0.1:5432/db never breaks URL parsing.
+    const DB_URL_SAFE_CHARS: &[u8] =
+        b"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     let (create_database, db_name, db_user, db_password) = if wants_db {
-        let prefix = if is_wordpress { "wp_" } else { "app_" };
+        let prefix = if is_wordpress {
+            "wp_"
+        } else if is_ferrous_cms {
+            "fcms_"
+        } else {
+            "app_"
+        };
         let ident = derive_db_ident(prefix, domain.as_str());
-        let pass = generate_secure_token(20, PASS_CHARS)?;
+        let pass = if is_ferrous_cms {
+            generate_secure_token(24, DB_URL_SAFE_CHARS)?
+        } else {
+            generate_secure_token(20, PASS_CHARS)?
+        };
         (true, ident.clone(), ident, pass)
     } else {
         (false, String::new(), String::new(), String::new())
@@ -1147,18 +1310,14 @@ pub async fn deploy_oneclick(
         framework: effective_framework,
         domain: domain.as_str().to_string(),
         aliases: Vec::new(),
-        internal_port: tpl.default_port.max(1024),
+        internal_port: fcms_internal_port.unwrap_or_else(|| tpl.default_port.max(1024)),
         working_dir: site_dir.as_path().display().to_string(),
         run_sub_dir: if is_laravel {
             "/public".to_string()
         } else {
             "/".to_string()
         },
-        exec_command: if tpl.exec_command_template.is_empty() {
-            "/usr/bin/env".to_string()
-        } else {
-            tpl.exec_command_template
-        },
+        exec_command: effective_exec_command,
         workers: 2,
         memory_limit_mb: 512,
         ssl_enabled: req.enable_ssl,
@@ -1176,6 +1335,13 @@ pub async fn deploy_oneclick(
         git_branch: String::new(),
         build_script: String::new(),
         web_server_engine: req.web_server_engine,
+        system_user: fcms_system_user.clone(),
+        cms_kind: if is_ferrous_cms {
+            Some("ferrous-cms".to_string())
+        } else {
+            None
+        },
+        extra_env_vars,
     };
 
     let mut deployed = crate::modules::apps::deploy_app(deploy_req, store, config, webserver).await?;
@@ -1183,6 +1349,140 @@ pub async fn deploy_oneclick(
         provision_logs.append(&mut deployed.logs);
         deployed.logs = provision_logs;
         let _ = store.upsert_app(&deployed);
+    }
+
+    // Auto-initialize FerrousCMS database, profile & admin account via STDIN CLI (never leaks secrets in argv)
+    if is_ferrous_cms {
+        let cms_profile =
+            crate::modules::ferrous_cms::normalize_cms_profile(req.cms_profile.as_deref());
+        let cms_admin_user = sanitize_wp_admin_user(req.admin_user.as_deref());
+        let cms_admin_email = sanitize_wp_admin_email(req.admin_email.as_deref(), domain.as_str());
+        let cms_admin_pass = match req
+            .admin_password
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| p.len() >= 10 && p.len() <= 128 && !p.chars().any(char::is_control))
+        {
+            Some(custom) => custom.to_string(),
+            None => generate_secure_token(18, PASS_CHARS)?,
+        };
+
+        let scheme = if deployed.ssl_enabled { "https" } else { "http" };
+        let site_url = format!("{scheme}://{}", domain.as_str());
+        let admin_url = format!("{site_url}/admin");
+        let cms_db_url = if create_database {
+            format!("postgres://{db_user}:{db_password}@127.0.0.1:5432/{db_name}")
+        } else {
+            format!(
+                "sqlite://{}?mode=rwc",
+                site_dir
+                    .as_path()
+                    .join("data/ferrous-cms.sqlite3")
+                    .display()
+            )
+        };
+
+        let mut auto_installed = false;
+        let setup_msg = if let Some(ref toml_path) = fcms_toml_path {
+            match crate::modules::ferrous_cms::run_fcms_cli_install(
+                site_dir.as_path(),
+                toml_path,
+                &cms_db_url,
+                &display_title,
+                &site_url,
+                cms_profile,
+                &cms_admin_user,
+                &cms_admin_email,
+                &cms_admin_pass,
+                fcms_system_user.as_deref(),
+                config,
+                executor,
+            )
+            .await
+            {
+                Ok(true) => {
+                    auto_installed = true;
+                    if !deployed.systemd_unit.is_empty()
+                        && executor.is_binary_available(AllowedBinary::Systemctl)
+                    {
+                        if let Ok(unit) = ServiceName::parse(&deployed.systemd_unit) {
+                            let unit_file = unit.unit_file_name();
+                            let _ = executor
+                                .run(
+                                    AllowedBinary::Systemctl,
+                                    &["restart", &unit_file],
+                                    CMD_TIMEOUT,
+                                )
+                                .await;
+                        }
+                    }
+                    let msg = format!(
+                        "Đã khởi tạo FerrousCMS (profile '{cms_profile}', user '{}', reverse proxy {}) và tạo tài khoản quản trị '{}'. Truy cập {admin_url}",
+                        fcms_system_user.as_deref().unwrap_or("fcms"),
+                        if matches!(req.web_server_engine, Some(WebServerEngineType::Nginx)) {
+                            "Nginx"
+                        } else {
+                            "FerrousX"
+                        },
+                        cms_admin_user
+                    );
+                    deployed
+                        .logs
+                        .push(format!("[{}] [ferrous-cms] {msg}", Utc::now().to_rfc3339()));
+                    msg
+                }
+                Ok(false) => {
+                    let msg = format!(
+                        "Đã cấu hình FerrousCMS (profile '{cms_profile}', user '{}', port {}). Cài binary /usr/local/bin/ferrous-cms hoặc hoàn tất tại {site_url}/admin/setup",
+                        fcms_system_user.as_deref().unwrap_or("fcms"),
+                        deployed.internal_port
+                    );
+                    deployed
+                        .logs
+                        .push(format!("[{}] [ferrous-cms] {msg}", Utc::now().to_rfc3339()));
+                    msg
+                }
+                Err(err) => {
+                    let msg = format!(
+                        "Đã tạo site FerrousCMS (tự động chạy CLI install báo lỗi: {err}). Bạn có thể hoàn tất trình cài đặt tại {site_url}/admin/setup"
+                    );
+                    deployed
+                        .logs
+                        .push(format!("[{}] [ferrous-cms] {msg}", Utc::now().to_rfc3339()));
+                    msg
+                }
+            }
+        } else {
+            format!("Đã triển khai FerrousCMS tại {site_url}")
+        };
+
+        let persisted_summary = OneClickSetupSummary {
+            site_url: site_url.clone(),
+            admin_url,
+            admin_user: cms_admin_user,
+            admin_password: None,
+            admin_email: cms_admin_email,
+            db_name: if create_database {
+                Some(db_name.clone())
+            } else {
+                Some("SQLite 3 (WAL)".to_string())
+            },
+            db_user: if create_database {
+                Some(db_user.clone())
+            } else {
+                fcms_system_user.clone()
+            },
+            auto_installed,
+            message: setup_msg,
+        };
+        deployed.setup_summary = Some(persisted_summary);
+        let _ = store.upsert_app(&deployed);
+
+        if let Some(ref mut summary) = deployed.setup_summary {
+            if auto_installed {
+                summary.admin_password = Some(cms_admin_pass);
+            }
+        }
     }
 
     // Auto-generate wp-config.php and automatically complete WordPress database & admin setup

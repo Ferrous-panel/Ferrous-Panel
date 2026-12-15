@@ -1892,7 +1892,8 @@ fn write_app_env_file(
     Ok(env_path)
 }
 
-pub fn render_systemd_unit_with_env_file(
+#[allow(clippy::too_many_arguments)]
+pub fn render_systemd_unit_for_user(
     app_name: &str,
     domain: &Domain,
     working_dir: &Path,
@@ -1900,7 +1901,14 @@ pub fn render_systemd_unit_with_env_file(
     memory_limit_mb: u64,
     env_vars: &[(String, String)],
     env_file_path: Option<&Path>,
+    system_user: Option<&str>,
 ) -> String {
+    let run_user = system_user
+        .map(str::trim)
+        .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("root"))
+        .unwrap_or("www-data");
+    let is_dedicated_user = run_user != "www-data";
+
     let mut out = String::new();
     out.push_str("[Unit]\n");
     out.push_str(&format!(
@@ -1911,8 +1919,8 @@ pub fn render_systemd_unit_with_env_file(
     out.push_str("After=network.target\n\n");
     out.push_str("[Service]\n");
     out.push_str("Type=simple\n");
-    out.push_str("User=www-data\n");
-    out.push_str("Group=www-data\n");
+    out.push_str(&format!("User={run_user}\n"));
+    out.push_str(&format!("Group={run_user}\n"));
     out.push_str(&format!("WorkingDirectory={}\n", working_dir.display()));
     out.push_str(&format!("ExecStart={exec_start}\n"));
     out.push_str("Restart=on-failure\n");
@@ -1924,13 +1932,24 @@ pub fn render_systemd_unit_with_env_file(
     out.push_str("PrivateTmp=true\n");
     out.push_str("ProtectKernelTunables=true\n");
     out.push_str("ProtectControlGroups=true\n");
+    if is_dedicated_user {
+        out.push_str("ProtectSystem=strict\n");
+        out.push_str("ProtectHome=true\n");
+        out.push_str("CapabilityBoundingSet=\n");
+        out.push_str("AmbientCapabilities=\n");
+        out.push_str(&format!("ReadWritePaths={}\n", working_dir.display()));
+    }
     if !env_vars.iter().any(|(k, _)| k == "PATH") {
         out.push_str(&format!(
             "Environment=\"PATH={ZERO_NODE_SYSTEM_SHIM_DIR}:/usr/local/bin:/usr/bin:/bin\"\n"
         ));
     }
     if !env_vars.iter().any(|(k, _)| k == "HOME") {
-        out.push_str("Environment=\"HOME=/var/www\"\n");
+        if is_dedicated_user {
+            out.push_str(&format!("Environment=\"HOME={}\"\n", working_dir.display()));
+        } else {
+            out.push_str("Environment=\"HOME=/var/www\"\n");
+        }
     }
     if !env_vars.iter().any(|(k, _)| k == "XDG_CACHE_HOME") {
         out.push_str("Environment=\"XDG_CACHE_HOME=/tmp/.cache\"\n");
@@ -1952,6 +1971,27 @@ pub fn render_systemd_unit_with_env_file(
     out.push_str("\n[Install]\n");
     out.push_str("WantedBy=multi-user.target\n");
     out
+}
+
+pub fn render_systemd_unit_with_env_file(
+    app_name: &str,
+    domain: &Domain,
+    working_dir: &Path,
+    exec_start: &str,
+    memory_limit_mb: u64,
+    env_vars: &[(String, String)],
+    env_file_path: Option<&Path>,
+) -> String {
+    render_systemd_unit_for_user(
+        app_name,
+        domain,
+        working_dir,
+        exec_start,
+        memory_limit_mb,
+        env_vars,
+        env_file_path,
+        None,
+    )
 }
 
 pub fn render_systemd_unit(
@@ -3260,7 +3300,29 @@ pub async fn deploy_app(
     let safe_working = SafePath::under_root(&config.wwwroot, &raw_working)?;
     std::fs::create_dir_all(safe_working.as_path())?;
 
+    let effective_system_user: Option<String> = match req
+        .system_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let parsed = crate::system::validate::SafeLinuxUser::parse(raw)?;
+            if parsed.as_str().eq_ignore_ascii_case("root") {
+                return Err(PanelError::Forbidden(
+                    "running a site daemon as root is forbidden".to_string(),
+                ));
+            }
+            Some(parsed.as_str().to_string())
+        }
+        None => None,
+    };
+
     let mut clean_envs: Vec<(String, String)> = Vec::new();
+    for ev in &req.extra_env_vars {
+        let (k, v) = validate_env_var(ev)?;
+        clean_envs.push((k, v));
+    }
     let app_name = if req.name.trim().is_empty() {
         domain.as_str().to_string()
     } else {
@@ -3313,12 +3375,14 @@ pub async fn deploy_app(
     )
     .await;
     initial_logs.extend(build_outcome.logs);
-    ensure_wwwroot_ownership(
-        safe_working.as_path(),
-        config,
-        webserver.executor().as_ref(),
-    )
-    .await;
+    if effective_system_user.is_none() {
+        ensure_wwwroot_ownership(
+            safe_working.as_path(),
+            config,
+            webserver.executor().as_ref(),
+        )
+        .await;
+    }
 
     let effective_doc_root =
         resolve_effective_doc_root(safe_working.as_path(), &req.run_sub_dir, req.framework);
@@ -3480,7 +3544,7 @@ pub async fn deploy_app(
         let unit_file = unit.unit_file_name();
         let unit_path = config.systemd_unit_dir.join(&unit_file);
         let env_file_path = write_app_env_file(config, &unit, &clean_envs)?;
-        let unit_content = render_systemd_unit_with_env_file(
+        let unit_content = render_systemd_unit_for_user(
             &app_name,
             &domain,
             &daemon_working_dir,
@@ -3488,6 +3552,7 @@ pub async fn deploy_app(
             req.memory_limit_mb,
             &clean_envs,
             Some(&env_file_path),
+            effective_system_user.as_deref(),
         );
         atomic_write_file(&unit_path, unit_content.as_bytes(), 0o644)?;
 
@@ -3774,6 +3839,13 @@ pub async fn deploy_app(
         logs: initial_logs,
         systemd_unit,
         nginx_vhost: rendered.config_path.display().to_string(),
+        system_user: effective_system_user,
+        cms_kind: req
+            .cms_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         setup_summary: None,
     };
 
@@ -3851,7 +3923,7 @@ async fn sync_app_runtime_after_build(
         ensure_default_js_envs(app.framework, app.internal_port, &mut clean_envs);
         let env_file_path = write_app_env_file(config, &service, &clean_envs)?;
         if let Ok(domain) = Domain::parse(&app.domain) {
-            let unit_content = render_systemd_unit_with_env_file(
+            let unit_content = render_systemd_unit_for_user(
                 &app.name,
                 &domain,
                 &daemon_dir,
@@ -3859,6 +3931,7 @@ async fn sync_app_runtime_after_build(
                 app.memory_limit_mb,
                 &clean_envs,
                 Some(&env_file_path),
+                app.system_user.as_deref(),
             );
             atomic_write_file(&unit_path, unit_content.as_bytes(), 0o644)?;
         }
@@ -4500,7 +4573,7 @@ pub async fn update_app_config(
         app.exec_command = exec_start.clone();
         ensure_default_js_envs(app.framework, app.internal_port, &mut validated_envs);
         let env_file_path = write_app_env_file(config, &unit, &validated_envs)?;
-        let content = render_systemd_unit_with_env_file(
+        let content = render_systemd_unit_for_user(
             &app.name,
             &domain,
             &daemon_dir,
@@ -4508,6 +4581,7 @@ pub async fn update_app_config(
             memory_limit_mb,
             &validated_envs,
             Some(&env_file_path),
+            app.system_user.as_deref(),
         );
         atomic_write_file(&unit_path, content.as_bytes(), 0o644)?;
         let executor = webserver.executor();
@@ -5399,6 +5473,13 @@ pub async fn delete_app_with_options(
         if unit_path.exists() {
             let _ = std::fs::remove_file(&unit_path);
         }
+        let env_path = config
+            .data_dir
+            .join("app-env")
+            .join(format!("{}.env", unit.as_str()));
+        if env_path.exists() {
+            let _ = std::fs::remove_file(&env_path);
+        }
         if executor.is_binary_available(AllowedBinary::Systemctl) {
             let _ = executor
                 .run(AllowedBinary::Systemctl, &["daemon-reload"], SYSTEMD_TIMEOUT)
@@ -5444,6 +5525,17 @@ pub async fn delete_app_with_options(
                 let _ = std::fs::remove_dir_all(safe_working.as_path());
             }
         }
+    }
+
+    if let Some(ref sys_user) = app.system_user {
+        crate::modules::ferrous_cms::remove_fcms_linux_user_if_unused(
+            sys_user,
+            id,
+            store,
+            config,
+            webserver.executor().as_ref(),
+        )
+        .await;
     }
 
     store.delete_app(id)?;

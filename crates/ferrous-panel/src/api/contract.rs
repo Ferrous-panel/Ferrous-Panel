@@ -299,6 +299,10 @@ pub struct ManagedApp {
     pub systemd_unit: String,
     pub nginx_vhost: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cms_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_summary: Option<OneClickSetupSummary>,
 }
 
@@ -405,6 +409,59 @@ pub struct DeployWebsiteRequest {
     pub build_script: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_server_engine: Option<WebServerEngineType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cms_kind: Option<String>,
+    #[serde(default)]
+    pub extra_env_vars: Vec<EnvVar>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FerrousCmsHealthReport {
+    pub app_id: String,
+    pub domain: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_user: Option<String>,
+    pub internal_port: u16,
+    pub reachable: bool,
+    pub status: String,
+    pub version: String,
+    pub db_driver: String,
+    pub installed: bool,
+    pub uptime_seconds: u64,
+    pub active_modules: Vec<String>,
+    pub active_theme: String,
+    pub checked_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FerrousCmsBackupResult {
+    pub app_id: String,
+    pub domain: String,
+    pub filename: String,
+    pub path: String,
+    pub size_mb: f64,
+    pub sha256: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FerrousCmsUpdateResult {
+    pub app_id: String,
+    pub domain: String,
+    pub binary_path: String,
+    pub previous_version: String,
+    pub new_version: String,
+    pub migrated: bool,
+    pub restarted: bool,
+    pub healthy: bool,
+    pub logs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -612,6 +669,8 @@ pub struct OneClickDeployRequest {
     pub auto_install_deps: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cms_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
